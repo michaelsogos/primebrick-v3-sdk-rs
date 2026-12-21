@@ -1,0 +1,13 @@
+//! microservice shell of the Primebrick fabric — boot, HTTP, NATS, config, lifecycle
+//!
+//! Baseline scaffold RS-W00 — domain lands surface-per-surface against the
+//! conformance harness, never before its spec exists.
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn baseline_scaffold_compiles() {
+        // non-vacuous baseline: the crate exists, compiles and links a test binary.
+        assert!(!env!("CARGO_PKG_NAME").is_empty());
+    }
+}
