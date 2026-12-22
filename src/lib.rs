@@ -3,7 +3,9 @@
 //! Baseline scaffold RS-W00 — domain lands surface-per-surface against the
 //! conformance harness, never before its spec exists.
 
+pub mod instance_identity;
 pub mod nats_events;
+pub mod service_registrar;
 
 #[cfg(test)]
 mod tests {

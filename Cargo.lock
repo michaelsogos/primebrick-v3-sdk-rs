@@ -918,8 +918,10 @@ name = "primebrick-sdk"
 version = "0.1.0"
 dependencies = [
  "async-nats",
+ "futures-util",
  "primebrick-core",
  "primebrick-dal-pg",
+ "tokio",
 ]
 
 [[package]]
