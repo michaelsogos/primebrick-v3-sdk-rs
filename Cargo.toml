@@ -9,3 +9,14 @@ description = "microservice shell of the Primebrick fabric — boot, HTTP, NATS,
 
 # Dependency admission per-slice (plan §8.3) — exact pins only, never ranges.
 [dependencies]
+primebrick-core = { path = "../primebrick-v3-core-rs" }
+primebrick-dal-pg = { path = "../primebrick-v3-dal-rs/crates/primebrick-dal-pg" }
+
+# RS-W10 admissions (plan §8.3 register — candidate pre-approved, per-real-consumption):
+# async-nats the NATS shell — live probe GREEN 2026-12-19 on the real stack
+# (connect/pubsub/rpc byte-exact), NESSUN backend TLS per D-RS15: the wire
+# defense is application-level envelope encryption (RS-W03), transport is
+# plaintext by deliberate design — enforced by
+# construction: default-features OFF (no ring/rustls TLS backend compiles at all),
+# only jetstream enabled; nkeys/kv/object-store/websockets never enter the graph.
+async-nats = { version = "=0.53.0", default-features = false, features = ["jetstream"] }
