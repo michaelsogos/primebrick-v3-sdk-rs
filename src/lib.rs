@@ -6,8 +6,11 @@
 pub mod auth_gateway;
 pub mod config_loader;
 pub mod entity_router;
+pub mod http_server;
+pub mod http_signing;
 pub mod instance_identity;
 pub mod nats_events;
+pub mod nonce_cache;
 pub mod service_registrar;
 pub mod shared_config;
 
