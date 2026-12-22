@@ -20,3 +20,13 @@ primebrick-dal-pg = { path = "../primebrick-v3-dal-rs/crates/primebrick-dal-pg" 
 # construction: default-features OFF (no ring/rustls TLS backend compiles at all),
 # only jetstream enabled; nkeys/kv/object-store/websockets never enter the graph.
 async-nats = { version = "=0.53.0", default-features = false, features = ["jetstream"] }
+
+# RS-W12 admissions (plan §8.3 register):
+# futures-util — the StreamExt seam for core-NATS subscriber consumption in
+# the lifecycle correlation-reply pattern. Same exact version already locked
+# transitively via async-nats and already admitted in the conformance testee
+# (RS-W10): zero new transitive weight.
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+# tokio — SAME pin already ratified in dal-rs since RS-W07 (same version,
+# same features): spawn/time for the heartbeat task machinery. Zero new weight.
+tokio = { version = "=1.54.2", features = ["rt", "time"] }
