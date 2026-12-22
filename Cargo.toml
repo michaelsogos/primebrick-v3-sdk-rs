@@ -29,4 +29,25 @@ async-nats = { version = "=0.53.0", default-features = false, features = ["jetst
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 # tokio — SAME pin already ratified in dal-rs since RS-W07 (same version,
 # same features): spawn/time for the heartbeat task machinery. Zero new weight.
-tokio = { version = "=1.54.2", features = ["rt", "time"] }
+tokio = { version = "=1.54.2", features = ["rt", "time", "net", "sync"] }
+
+# RS-W16 admission (plan §8.3 register — candidate probe-verified, approval
+# contextual to this slice): axum the HTTP shell CHIUSA — brick authors never
+# see it; behavioral logic lives in the closed pipeline (health/provenance/
+# routing/error units), axum is pure transport: one fallback handler, zero
+# framework semantics leaking into behavior. default-features OFF: no serde
+# integration, no tokio macros duplication — the wire is ext-json core-rs.
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "query"] }
+
+# RS-W16 wire-crypto consumption (same exact pins already admitted RS-W03 in
+# core-rs — zero new transitive weight, they are already in the shared lock):
+# the provenance chain IS wire crypto (HMAC derivation, AES-GCM sealing,
+# sha256 canonical hashing, base64url unpadded wire encoding).
+aes-gcm = "=0.11.1"
+hmac = "=0.13.0"
+sha2 = "=0.11.3"
+base64 = "=0.23.1"
+# regex — exempt-path matching is regex-search semantics BY CONTRACT (the
+# reference compiles the configured patterns); already in the shared lock at
+# this exact version transitively — zero new weight.
+regex = "=1.13.2"
