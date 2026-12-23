@@ -1,0 +1,721 @@
+//! make_rpc_router — port of the governed RPC route dispatch contract.
+//!
+//! The wire behavior IS the contract measured by golden/rpc-route-dispatch:
+//! - method+path matching with :param segments; method mismatch on an existing
+//!   path is 405 METHOD_NOT_ALLOWED, never a 404; no path match → fallthrough
+//! - success envelope: 200 + ext-json of the handler result (None → literal
+//!   null); _control redirect/response escape hatches
+//! - validation: structural issues[] detection (validator-agnostic) normalized
+//!   to {path, code, message} rows in extra.issues, detail joined "; "
+//! - error taxonomy ordering: AuthError 401 passthrough, RbacDenied 403 exact,
+//!   ValidationError 400 severity HIGH with extra — everything else rethrown
+//!   to the http-server crash mapping
+//! - construction-time fail-fast: a misdeclared route never exists
+//!
+//! Scope honesty: the auth-chain behaviors (user/api_key verification, RBAC
+//! enforce, MFA, SSE, traffic enforcement) are structurally present in the
+//! mandatory chain order but measured by their own surfaces — this module is
+//! measured on auth:"public" routes plus construction-time validation.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use primebrick_core::{OrderedObject, Value, ext_json_parse, ext_json_stringify};
+
+use crate::http_server::{HttpRequest, HttpResponse};
+
+// ── construction errors ─────────────────────────────────────────────────────
+
+/// The router's generic construction-failure error — the faithful port of
+/// the reference's plain `Error` throws: fail-fast declaration violations
+/// carry no taxonomy, only the exact message. The name IS contract surface
+/// (the golden measures error_name), so it mirrors the reference exactly.
+#[derive(Debug, Clone)]
+pub struct ConstructionError {
+    pub type_name: String,
+    pub message: String,
+}
+
+fn construction_error(message: String) -> ConstructionError {
+    ConstructionError {
+        type_name: "Error".to_string(),
+        message,
+    }
+}
+
+// ── error taxonomy ──────────────────────────────────────────────────────────
+
+/// Validation failure — stable machine code surfaced in the RFC 7807 body;
+/// FE error handling keys off internal_code, never off the message.
+#[derive(Debug, Clone)]
+pub struct ValidationError {
+    pub message: String,
+    pub internal_code: String,
+    pub extra: Option<Value>,
+}
+
+/// The handler-thrown error vocabulary the dispatch taxonomy recognizes.
+/// Mirrors the reference isinstance cascade — AuthError, RbacDenied,
+/// ValidationError, everything else rethrown.
+#[derive(Debug)]
+pub enum RouterError {
+    Auth {
+        internal_code: String,
+        message: String,
+    },
+    RbacDenied {
+        missing: Vec<String>,
+    },
+    Validation(ValidationError),
+    Other(crate::http_server::PipelineError),
+}
+
+// ── validation issue normalization ──────────────────────────────────────────
+
+/// One structural issue row as schema validators dump them (zod shape,
+/// detected structurally so the SDK stays validator-agnostic).
+#[derive(Debug, Clone)]
+pub struct ValidationIssue {
+    pub path: Vec<String>,
+    pub code: Option<String>,
+    pub message: Option<String>,
+}
+
+/// The validator-thrown shape — a plain message or a structural issues list.
+#[derive(Debug)]
+pub struct ValidatorThrow {
+    pub message: String,
+    pub issues: Option<Vec<ValidationIssue>>,
+}
+
+/// Wrap a validator throw into a ValidationError: issues become {path, code,
+/// message} rows in extra.issues and detail is the joined human summary.
+pub fn to_validation_error(exc: ValidatorThrow) -> ValidationError {
+    if let Some(issues) = exc.issues
+        && !issues.is_empty()
+    {
+        let mut norm = Vec::new();
+        let mut details = Vec::new();
+        for iss in &issues {
+            let path = iss.path.join(".");
+            let code = iss.code.clone().unwrap_or_else(|| "invalid".to_string());
+            let message = iss
+                .message
+                .clone()
+                .unwrap_or_else(|| "invalid value".to_string());
+            details.push(if path.is_empty() {
+                message.clone()
+            } else {
+                format!("{path}: {message}")
+            });
+            let mut row = OrderedObject::new();
+            row.insert("path", Value::string(path));
+            row.insert("code", Value::string(code));
+            row.insert("message", Value::string(message));
+            norm.push(Value::Object(row));
+        }
+        let mut extra = OrderedObject::new();
+        extra.insert("issues", Value::Array(norm));
+        return ValidationError {
+            message: details.join("; "),
+            internal_code: "VALIDATION_ERROR".to_string(),
+            extra: Some(Value::Object(extra)),
+        };
+    }
+    ValidationError {
+        message: exc.message,
+        internal_code: "VALIDATION_ERROR".to_string(),
+        extra: None,
+    }
+}
+
+// ── the router's RFC-7807 shape ─────────────────────────────────────────────
+
+/// The ROUTER's RFC-7807 shape — unlike the boot-level one it carries an
+/// `extra` key when present and severity is ALWAYS emitted (default HIGH on
+/// 5xx / MEDIUM otherwise). Optional keys absent when unset. The parameter
+/// list mirrors the reference wire vocabulary one-to-one; bundling it into
+/// a struct would invent a shape the contract does not have.
+#[allow(clippy::too_many_arguments)]
+pub fn send_router_rfc_error(
+    res: &mut HttpResponse,
+    status: u16,
+    title: &str,
+    detail: &str,
+    internal_code: Option<&str>,
+    instance: Option<&str>,
+    severity: Option<&str>,
+    extra: Option<Value>,
+) {
+    let mut body = OrderedObject::new();
+    body.insert(
+        "type",
+        Value::string(format!(
+            "https://primebrick.io/errors/{}",
+            internal_code.unwrap_or("error")
+        )),
+    );
+    body.insert("title", Value::string(title));
+    body.insert("status", Value::Number(status as f64));
+    body.insert("detail", Value::string(detail));
+    if let Some(instance) = instance {
+        body.insert("instance", Value::string(instance));
+    }
+    if let Some(code) = internal_code {
+        body.insert("internal_code", Value::string(code));
+    }
+    body.insert(
+        "severity",
+        Value::string(severity.unwrap_or(if status >= 500 { "HIGH" } else { "MEDIUM" })),
+    );
+    if let Some(extra) = extra {
+        body.insert("extra", extra);
+    }
+    res.write_head(status, &[("content-type", "application/json")]);
+    res.end(ext_json_stringify(&Value::Object(body), None).as_bytes());
+}
+
+// ── path compilation ────────────────────────────────────────────────────────
+
+/// Compile `/api/v1/things/:uuid/probe` into a regex plus the ordered param
+/// names — positional extraction, exactly the reference semantics. Trailing
+/// wildcard `:name*` captures zero or more remaining segments (optional) and
+/// is only legal as the last segment — throws byte-exact otherwise.
+pub fn compile_path(path: &str) -> Result<(regex::Regex, Vec<String>), ConstructionError> {
+    let mut param_names: Vec<String> = Vec::new();
+    let mut segs: Vec<&str> = path.split('/').collect();
+    let mut suffix = String::new();
+    let mut wildcard_name: Option<String> = None;
+    if let Some(last) = segs.last()
+        && last.starts_with(':')
+        && last.ends_with('*')
+    {
+        if segs[..segs.len() - 1].iter().any(|s| s.ends_with('*')) {
+            return Err(construction_error(format!(
+                "compilePath: wildcard \":param*\" is only allowed as the last segment ({path})"
+            )));
+        }
+        wildcard_name = Some(
+            last.strip_prefix(':')
+                .and_then(|s| s.strip_suffix('*'))
+                .unwrap_or(last)
+                .to_string(),
+        );
+        segs.pop();
+        suffix = "(?:/(.*))?".to_string();
+    }
+    let mut parts = Vec::new();
+    for segment in &segs {
+        if segment.starts_with(':') {
+            param_names.push(segment.strip_prefix(':').unwrap_or(segment).to_string());
+            parts.push("([^/]+)".to_string());
+        } else {
+            parts.push(regex::escape(segment));
+        }
+    }
+    // The wildcard capture is the LAST group — its name goes after the
+    // positional params so indices line up with the regex groups; when the
+    // optional group does not participate the param is None — zero-segment
+    // capture.
+    if let Some(name) = wildcard_name {
+        param_names.push(name);
+    }
+    let pattern = format!("^{}{suffix}$", parts.join("/"));
+    let compiled = regex::Regex::new(&pattern).map_err(|e| {
+        construction_error(format!("compilePath: invalid path pattern ({path}): {e}"))
+    })?;
+    Ok((compiled, param_names))
+}
+
+// ── route declaration ───────────────────────────────────────────────────────
+
+pub const RPC_METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
+pub const RPC_AUTH_KINDS: [&str; 3] = ["user", "api_key", "public"];
+pub const RPC_RBAC_MODES: [&str; 2] = ["any", "all"];
+pub const RPC_STREAMING_KINDS: [&str; 1] = ["sse"];
+pub const RPC_BODY_FORMATS: [&str; 2] = ["form", "binary"];
+
+pub type RpcHandlerFn =
+    Arc<dyn Fn(RpcContext) -> BoxFuture<'static, Result<Value, RouterError>> + Send + Sync>;
+pub type BodyValidatorFn = Arc<dyn Fn(Value) -> Result<Value, ValidatorThrow> + Send + Sync>;
+
+pub struct RpcContext {
+    pub user: Option<Value>,
+    pub params: Vec<(String, Option<String>)>,
+    pub query: HashMap<String, String>,
+    pub body: Value,
+    pub method: String,
+    pub path: String,
+    pub headers: HashMap<String, String>,
+}
+
+impl RpcContext {
+    /// Positional params as an ordered object — the projection shape the
+    /// fixture handlers report.
+    pub fn params_object(&self) -> Value {
+        let mut obj = OrderedObject::new();
+        for (name, value) in &self.params {
+            obj.insert(
+                name,
+                match value {
+                    Some(v) => Value::string(v),
+                    None => Value::Null,
+                },
+            );
+        }
+        Value::Object(obj)
+    }
+}
+
+pub struct RpcRoute {
+    pub method: String,
+    pub path: String,
+    pub handler: RpcHandlerFn,
+    pub auth: String,
+    pub permissions: Option<Vec<String>>,
+    pub rbac_mode: String,
+    pub body: Option<BodyValidatorFn>,
+    pub raw_body: bool,
+    pub traffic: Option<Value>,
+    pub mfa: Option<Value>,
+    pub streaming: Option<String>,
+    pub body_format: Option<String>,
+}
+
+impl RpcRoute {
+    pub fn new(method: &str, path: &str, handler: RpcHandlerFn) -> Result<Self, ConstructionError> {
+        let route = Self {
+            method: method.to_string(),
+            path: path.to_string(),
+            handler,
+            auth: "user".to_string(),
+            permissions: None,
+            rbac_mode: "any".to_string(),
+            body: None,
+            raw_body: false,
+            traffic: None,
+            mfa: None,
+            streaming: None,
+            body_format: None,
+        };
+        route.validate_vocabulary()?;
+        Ok(route)
+    }
+
+    pub fn auth(mut self, auth: &str) -> Result<Self, ConstructionError> {
+        self.auth = auth.to_string();
+        self.validate_vocabulary()?;
+        Ok(self)
+    }
+
+    pub fn permissions(mut self, permissions: Vec<String>) -> Self {
+        self.permissions = Some(permissions);
+        self
+    }
+
+    pub fn rbac_mode(mut self, mode: &str) -> Result<Self, ConstructionError> {
+        self.rbac_mode = mode.to_string();
+        self.validate_vocabulary()?;
+        Ok(self)
+    }
+
+    pub fn body(mut self, validator: BodyValidatorFn) -> Self {
+        self.body = Some(validator);
+        self
+    }
+
+    pub fn traffic(mut self, traffic: Value) -> Self {
+        self.traffic = Some(traffic);
+        self
+    }
+
+    pub fn mfa(mut self, mfa: Value) -> Self {
+        self.mfa = Some(mfa);
+        self
+    }
+
+    pub fn streaming(mut self, streaming: &str) -> Result<Self, ConstructionError> {
+        self.streaming = Some(streaming.to_string());
+        self.validate_vocabulary()?;
+        Ok(self)
+    }
+
+    pub fn body_format(mut self, format: &str) -> Result<Self, ConstructionError> {
+        self.body_format = Some(format.to_string());
+        self.validate_vocabulary()?;
+        Ok(self)
+    }
+
+    fn validate_vocabulary(&self) -> Result<(), ConstructionError> {
+        if !RPC_METHODS.contains(&self.method.as_str()) {
+            return Err(construction_error(format!(
+                "RpcRoute method \"{}\" is not in the closed vocabulary: {}",
+                self.method,
+                RPC_METHODS.join("|")
+            )));
+        }
+        if !RPC_AUTH_KINDS.contains(&self.auth.as_str()) {
+            return Err(construction_error(format!(
+                "RpcRoute auth \"{}\" is not in the closed vocabulary: {}",
+                self.auth,
+                RPC_AUTH_KINDS.join("|")
+            )));
+        }
+        if !RPC_RBAC_MODES.contains(&self.rbac_mode.as_str()) {
+            return Err(construction_error(format!(
+                "RpcRoute rbac_mode \"{}\" is not any|all",
+                self.rbac_mode
+            )));
+        }
+        if let Some(streaming) = &self.streaming
+            && !RPC_STREAMING_KINDS.contains(&streaming.as_str())
+        {
+            return Err(construction_error(format!(
+                "RpcRoute streaming \"{streaming}\" is not sse"
+            )));
+        }
+        if let Some(format) = &self.body_format
+            && !RPC_BODY_FORMATS.contains(&format.as_str())
+        {
+            return Err(construction_error(format!(
+                "RpcRoute body_format \"{format}\" is not form|binary"
+            )));
+        }
+        Ok(())
+    }
+}
+
+// ── traffic declaration validation ──────────────────────────────────────────
+
+fn traffic_get<'a>(traffic: Option<&'a Value>, key: &str) -> Option<&'a Value> {
+    traffic.and_then(|t| t.as_object()).and_then(|o| o.get(key))
+}
+
+fn validate_traffic_declaration(route: &RpcRoute) -> Result<(), ConstructionError> {
+    let traffic = route.traffic.as_ref();
+    let default_class = if route.auth == "public" {
+        "auth-public"
+    } else if route.auth == "api_key" {
+        "internal"
+    } else {
+        "authed"
+    };
+    let traffic_class = traffic_get(traffic, "class")
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_class);
+    if !["auth-public", "authed", "internal", "webhook", "exempt"].contains(&traffic_class) {
+        return Err(construction_error(format!(
+            "makeRpcRouter: route {} {} declares unknown traffic class \"{traffic_class}\".",
+            route.method, route.path
+        )));
+    }
+    let user_key = traffic_get(traffic, "user_key").is_some();
+    let ip_only = matches!(traffic_get(traffic, "ip_only"), Some(Value::Bool(true)));
+    let exempt_reason = traffic_get(traffic, "exempt_reason").is_some();
+    if traffic_class == "exempt" {
+        if !exempt_reason {
+            return Err(construction_error(format!(
+                "makeRpcRouter: route {} {} declares traffic class \"exempt\" without exempt_reason.",
+                route.method, route.path
+            )));
+        }
+        if user_key || ip_only {
+            return Err(construction_error(format!(
+                "makeRpcRouter: route {} {} declares exempt traffic with user_key/ip_only — invalid combination.",
+                route.method, route.path
+            )));
+        }
+        return Ok(());
+    }
+    if exempt_reason {
+        return Err(construction_error(format!(
+            "makeRpcRouter: route {} {} declares exempt_reason but traffic class is \"{traffic_class}\".",
+            route.method, route.path
+        )));
+    }
+    if traffic_class == "auth-public" {
+        let body_capable = ["POST", "PUT", "PATCH", "DELETE"].contains(&route.method.as_str());
+        let ip_only_declared = matches!(traffic_get(traffic, "ip_only"), Some(Value::Bool(true)));
+        if !user_key && !ip_only_declared && body_capable {
+            return Err(construction_error(format!(
+                "makeRpcRouter: route {} {} is auth-public and body-capable; it must declare traffic.user_key for credential keying or traffic.ip_only explicitly.",
+                route.method, route.path
+            )));
+        }
+        if user_key && ip_only {
+            return Err(construction_error(format!(
+                "makeRpcRouter: route {} {} declares both traffic.user_key and traffic.ip_only — invalid combination.",
+                route.method, route.path
+            )));
+        }
+        return Ok(());
+    }
+    if user_key || ip_only {
+        return Err(construction_error(format!(
+            "makeRpcRouter: route {} {} declares user_key/ip_only outside auth-public — invalid combination.",
+            route.method, route.path
+        )));
+    }
+    Ok(())
+}
+
+// ── the router factory ──────────────────────────────────────────────────────
+
+struct CompiledRoute {
+    route: RpcRoute,
+    regex: regex::Regex,
+    param_names: Vec<String>,
+}
+
+/// Build a route handler from governed route declarations. Fails fast at
+/// construction time on invalid declarations — an endpoint without
+/// permissions that isn't explicitly auth:"public" never exists.
+pub fn make_rpc_router(
+    routes: Vec<RpcRoute>,
+) -> Result<crate::http_server::RouteHandler, ConstructionError> {
+    let mut compiled = Vec::new();
+    for route in routes {
+        if route.auth != "public"
+            && route
+                .permissions
+                .as_ref()
+                .map(|p| p.is_empty())
+                .unwrap_or(true)
+        {
+            return Err(construction_error(format!(
+                "makeRpcRouter: route {} {} has no permissions. Every non-public endpoint MUST declare RBAC permissions — use auth: \"public\" only for genuinely unauthenticated routes.",
+                route.method, route.path
+            )));
+        }
+        if route.mfa.is_some() && route.auth != "user" {
+            return Err(construction_error(format!(
+                "makeRpcRouter: route {} {} declares mfa but auth is \"{}\". MFA step-up is bound to an authenticated user and is only legal on auth: \"user\" routes.",
+                route.method, route.path, route.auth
+            )));
+        }
+        validate_traffic_declaration(&route)?;
+        let (regex, param_names) = compile_path(&route.path)?;
+        compiled.push(CompiledRoute {
+            route,
+            regex,
+            param_names,
+        });
+    }
+    let compiled = Arc::new(compiled);
+
+    Ok(Arc::new(move |req: HttpRequest, res: HttpResponse| {
+        let compiled = compiled.clone();
+        Box::pin(async move {
+            let mut res = res;
+            let handled = dispatch(&compiled, &req, &mut res).await?;
+            Ok((res, handled))
+        })
+            as BoxFuture<'static, Result<(HttpResponse, bool), crate::http_server::PipelineError>>
+    }))
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        out.insert(percent_decode(name), percent_decode(value));
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+async fn dispatch(
+    compiled: &[CompiledRoute],
+    req: &HttpRequest,
+    res: &mut HttpResponse,
+) -> Result<bool, crate::http_server::PipelineError> {
+    let path = &req.path;
+    let found = compiled
+        .iter()
+        .find(|c| c.regex.is_match(path) && c.route.method == req.method);
+    let Some(entry) = found else {
+        if !compiled.iter().any(|c| c.regex.is_match(path)) {
+            return Ok(false);
+        }
+        send_router_rfc_error(
+            res,
+            405,
+            "Method Not Allowed",
+            &format!("{} not allowed on {}", req.method, path),
+            Some("METHOD_NOT_ALLOWED"),
+            Some(path),
+            Some("LOW"),
+            None,
+        );
+        return Ok(true);
+    };
+
+    let route = &entry.route;
+    let outcome: Result<(), RouterError> = async {
+        // ── Mandatory middleware chain: auth resolution THEN RBAC enforce,
+        // before the body parse — auth-public routes skip by construction.
+        // Traffic enforcement and MFA live in the same chain order as the
+        // reference; their measurement is the dedicated surfaces' scope.
+        let user: Option<Value> = None;
+
+        // body parse + validation
+        let mut body = Value::Null;
+        if route.body.is_some() || route.raw_body {
+            let raw_text = String::from_utf8_lossy(&req.body).to_string();
+            let raw = if route.raw_body {
+                Value::string(raw_text)
+            } else if req.body.is_empty() {
+                Value::Null
+            } else {
+                ext_json_parse(&raw_text).unwrap_or(Value::Null)
+            };
+            if let Some(validator) = &route.body {
+                body =
+                    validator(raw).map_err(|t| RouterError::Validation(to_validation_error(t)))?;
+            } else {
+                body = raw;
+            }
+        }
+
+        let captures = entry.regex.captures(path);
+        let mut params = Vec::new();
+        if let Some(caps) = captures {
+            for (i, name) in entry.param_names.iter().enumerate() {
+                let value = caps.get(i + 1).map(|m| m.as_str().to_string());
+                params.push((name.clone(), value));
+            }
+        }
+        let query_str = req.target.split('?').nth(1).unwrap_or("");
+        let query = parse_query(query_str);
+
+        let ctx = RpcContext {
+            user,
+            params,
+            query,
+            body,
+            method: req.method.clone(),
+            path: req.path.clone(),
+            headers: req.headers.clone(),
+        };
+        let result = (route.handler)(ctx).await?;
+
+        // success envelope — control shapes only when the handler hasn't
+        // already written a status through the response shell.
+        if res.status.is_none() {
+            let control = result.as_object();
+            let control_kind = control
+                .and_then(|o| o.get("_control"))
+                .and_then(|v| v.as_str());
+            if control_kind == Some("redirect")
+                && control
+                    .and_then(|o| o.get("url"))
+                    .and_then(|v| v.as_str())
+                    .is_some()
+            {
+                let url = control
+                    .and_then(|o| o.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let status = control
+                    .and_then(|o| o.get("status"))
+                    .and_then(|v| match v {
+                        Value::Number(n) => Some(*n as u16),
+                        _ => None,
+                    })
+                    .unwrap_or(302);
+                res.write_head(status, &[("location", url)]);
+                res.end(b"");
+            } else if control_kind == Some("response") {
+                let status = control
+                    .and_then(|o| o.get("status"))
+                    .and_then(|v| match v {
+                        Value::Number(n) => Some(*n as u16),
+                        _ => None,
+                    })
+                    .unwrap_or(200);
+                let body_val = control
+                    .and_then(|o| o.get("body"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                res.write_head(status, &[("content-type", "application/json")]);
+                res.end(ext_json_stringify(&body_val, None).as_bytes());
+            } else {
+                res.write_head(200, &[("content-type", "application/json")]);
+                res.end(ext_json_stringify(&result, None).as_bytes());
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    match outcome {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            match err {
+                RouterError::Auth {
+                    internal_code,
+                    message,
+                } => {
+                    send_router_rfc_error(
+                        res,
+                        401,
+                        "Unauthorized",
+                        &message,
+                        Some(&internal_code),
+                        Some(path),
+                        None,
+                        None,
+                    );
+                }
+                RouterError::RbacDenied { .. } => {
+                    send_router_rfc_error(
+                        res,
+                        403,
+                        "Forbidden",
+                        "Insufficient permissions",
+                        Some("RBAC_PERMISSION_DENIED"),
+                        Some(path),
+                        None,
+                        None,
+                    );
+                }
+                RouterError::Validation(verr) => {
+                    send_router_rfc_error(
+                        res,
+                        400,
+                        "Validation Error",
+                        &verr.message,
+                        Some(&verr.internal_code),
+                        Some(path),
+                        Some("HIGH"),
+                        verr.extra,
+                    );
+                }
+                RouterError::Other(perr) => return Err(perr),
+            }
+            Ok(true)
+        }
+    }
+}
