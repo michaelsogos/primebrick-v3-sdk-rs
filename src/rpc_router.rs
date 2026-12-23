@@ -244,6 +244,11 @@ pub struct RpcContext {
     pub user: Option<Value>,
     pub params: Vec<(String, Option<String>)>,
     pub query: HashMap<String, String>,
+    /// Ordered (key, value) query pairs with repetition preserved — the
+    /// parse_qsl(keep_blank_values=True) mirror. The bracket-notation query
+    /// parser and the reasons parser consume repetition contractually; the
+    /// flat map above cannot carry it.
+    pub query_pairs: Vec<(String, String)>,
     pub body: Value,
     pub method: String,
     pub path: String,
@@ -642,6 +647,20 @@ async fn maybe_reward_traffic(
     }
 }
 
+/// parse_qsl(keep_blank_values=True) — ordered pairs, repetition preserved,
+/// blank values kept, percent-decoded with the plus-as-space form rule.
+fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        out.push((percent_decode(name), percent_decode(value)));
+    }
+    out
+}
+
 fn parse_query(query: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for pair in query.split('&') {
@@ -1036,6 +1055,7 @@ async fn dispatch(
         }
         let query_str = req.target.split('?').nth(1).unwrap_or("");
         let query = parse_query(query_str);
+        let query_pairs = parse_query_pairs(query_str);
 
         let is_sse = route.streaming.as_deref() == Some("sse");
         let sse_state =
@@ -1045,6 +1065,7 @@ async fn dispatch(
             user,
             params,
             query,
+            query_pairs,
             body,
             method: req.method.clone(),
             path: req.path.clone(),

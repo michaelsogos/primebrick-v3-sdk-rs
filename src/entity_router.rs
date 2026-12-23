@@ -432,9 +432,14 @@ pub fn assemble_meta(cfg: &RouterConfig, registered: &[String]) -> Result<Value,
         .as_object()
         .ok_or_else(|| "router config meta is not an object".to_string())?;
     let mut out = meta_obj.clone();
-    if let Some(template) = resolve_display_template(&cfg.meta) {
-        out.insert("display_name", Value::string(template));
-    }
+    // the reference spreads display_name: resolveDisplayTemplate(meta)
+    // unconditionally — the key is ALWAYS served, null when neither
+    // display_name nor display_field authored anything.
+    let template = resolve_display_template(&cfg.meta);
+    out.insert(
+        "display_name",
+        template.map(Value::string).unwrap_or(Value::Null),
+    );
     out.insert(
         "collaboration",
         Value::object([
@@ -460,5 +465,1024 @@ pub fn registered_actions(cfg: &RouterConfig) -> Vec<String> {
         .iter()
         .filter(|a| op_permissions(cfg, a).is_some())
         .map(|a| (*a).to_string())
+        .collect()
+}
+
+// ─── Bracket-notation query parser ──────────────────────────────────────────
+// filters[0][field]=x → { filters: [{field:"x"}] }; search_in[]=a&search_in[]=b
+// → arrays; repeated flat keys → arrays. Same surface Express `qs` produces —
+// positional assignment ported clause-for-clause from the reference.
+
+fn is_index_segment(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+}
+
+fn want_array(next: Option<&String>) -> bool {
+    match next {
+        Some(s) => s.is_empty() || is_index_segment(s),
+        None => false,
+    }
+}
+
+/// Descend into `node` (already the correctly-shaped container) consuming
+/// segments[i..] — the reference `_assign_bracket_path` loop made recursive:
+/// list nodes index/push positionally with null padding, object nodes key by
+/// the verbatim segment. The non-numeric segment in a list position is outside
+/// the measured contract (the reference raises ValueError mid-parse); index 0
+/// is the survival choice, never contract.
+fn bracket_descend(node: Value, segments: &[String], i: usize, value: &str) -> Value {
+    let seg = &segments[i];
+    let last = i == segments.len() - 1;
+    match node {
+        Value::Array(mut arr) => {
+            let idx = if seg.is_empty() {
+                arr.len()
+            } else {
+                seg.parse::<usize>().unwrap_or(0)
+            };
+            while arr.len() <= idx {
+                arr.push(Value::Null);
+            }
+            if last {
+                arr[idx] = Value::string(value);
+            } else {
+                let child = std::mem::replace(&mut arr[idx], Value::Null);
+                let child = if matches!(child, Value::Object(_) | Value::Array(_)) {
+                    child
+                } else if want_array(segments.get(i + 1)) {
+                    Value::Array(Vec::new())
+                } else {
+                    Value::object([])
+                };
+                arr[idx] = bracket_descend(child, segments, i + 1, value);
+            }
+            Value::Array(arr)
+        }
+        Value::Object(mut obj) => {
+            if last {
+                if seg.is_empty() || is_index_segment(seg) {
+                    let child = obj.get(seg).cloned().unwrap_or(Value::Array(Vec::new()));
+                    let mut arr = match child {
+                        Value::Array(a) => a,
+                        _ => Vec::new(),
+                    };
+                    if seg.is_empty() {
+                        arr.push(Value::string(value));
+                    } else {
+                        let idx = seg.parse::<usize>().unwrap_or(0);
+                        if idx >= arr.len() {
+                            arr.push(Value::string(value));
+                        } else {
+                            arr[idx] = Value::string(value);
+                        }
+                    }
+                    obj.insert(seg.clone(), Value::Array(arr));
+                } else {
+                    obj.insert(seg.clone(), Value::string(value));
+                }
+                return Value::Object(obj);
+            }
+            let child = obj.get(seg).cloned();
+            let child = match child {
+                Some(c @ (Value::Object(_) | Value::Array(_))) => c,
+                _ => {
+                    if want_array(segments.get(i + 1)) {
+                        Value::Array(Vec::new())
+                    } else {
+                        Value::object([])
+                    }
+                }
+            };
+            let child = bracket_descend(child, segments, i + 1, value);
+            obj.insert(seg.clone(), child);
+            Value::Object(obj)
+        }
+        other => other,
+    }
+}
+
+/// parseBracketQuery — the input is the ordered (key, value) pair list
+/// (repetition is contractual: repeated keys collapse into arrays). Insertion
+/// order is byte contract — the echo surfaces the parse verbatim.
+pub fn parse_bracket_query(pairs: &[(String, String)]) -> Value {
+    let mut root = OrderedObject::new();
+    for (key, value) in pairs {
+        // BRACKET_RE — base is the run before the first bracket, segments are
+        // the bracket contents in order. Keys without a match never parse.
+        let (base, bracket_part) = match key.find('[') {
+            Some(pos) => (&key[..pos], &key[pos..]),
+            None => (key.as_str(), ""),
+        };
+        let mut segments: Vec<String> = Vec::new();
+        let mut rest = bracket_part;
+        let mut valid = !base.is_empty() && !base.contains(['[', ']']);
+        while valid && !rest.is_empty() {
+            if let Some(close) = rest.find(']') {
+                if !rest.starts_with('[') {
+                    valid = false;
+                    break;
+                }
+                let inner = &rest[1..close];
+                if inner.contains(['[', ']']) {
+                    valid = false;
+                    break;
+                }
+                segments.push(inner.to_string());
+                rest = &rest[close + 1..];
+            } else {
+                valid = false;
+            }
+        }
+        if !valid {
+            continue;
+        }
+        if segments.is_empty() {
+            if let Some(prev) = root.get(base).cloned() {
+                match prev {
+                    Value::Array(mut arr) => {
+                        arr.push(Value::string(value));
+                        root.insert(base, Value::Array(arr));
+                    }
+                    other => {
+                        root.insert(base, Value::Array(vec![other, Value::string(value)]));
+                    }
+                }
+            } else {
+                root.insert(base, Value::string(value));
+            }
+            continue;
+        }
+        if !matches!(
+            root.get(base),
+            Some(Value::Object(_)) | Some(Value::Array(_))
+        ) {
+            root.insert(
+                base,
+                if want_array(segments.first()) {
+                    Value::Array(Vec::new())
+                } else {
+                    Value::object([])
+                },
+            );
+        }
+        if let Some(node) = root.get(base).cloned() {
+            let node = bracket_descend(node, &segments, 0, value);
+            root.insert(base, node);
+        }
+    }
+    Value::Object(root)
+}
+
+// ─── Query coercion ─────────────────────────────────────────────────────────
+
+use crate::rpc_router::{RouterError, ValidationError, ValidatorThrow};
+
+fn validation_error(message: impl Into<String>, internal_code: &str) -> RouterError {
+    RouterError::Validation(ValidationError {
+        message: message.into(),
+        internal_code: internal_code.to_string(),
+        extra: None,
+    })
+}
+
+/// requireVersion — the write guard: int >= 0, never absent, never fractional.
+pub fn require_version(
+    query: &std::collections::HashMap<String, String>,
+) -> Result<i64, RouterError> {
+    let parsed: Option<f64> = query.get("version").and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        trimmed.parse::<f64>().ok()
+    });
+    match parsed {
+        Some(n) if n.fract() == 0.0 && n >= 0.0 => Ok(n as i64),
+        _ => Err(validation_error(
+            "Query param 'version' (int) is required for this write",
+            "VERSION_REQUIRED",
+        )),
+    }
+}
+
+/// parseReasons — first-class reason keys `reasons[label_key]=verbatim` from
+/// the ordered query pairs; empty values are malformed, never absent.
+pub fn parse_reasons(pairs: &[(String, String)]) -> Result<Option<OrderedObject>, RouterError> {
+    let mut out = OrderedObject::new();
+    let mut seen = false;
+    for (key, value) in pairs {
+        if !key.starts_with("reasons[") || !key.ends_with(']') {
+            continue;
+        }
+        let label = &key["reasons[".len()..key.len() - 1];
+        if label.is_empty() || label.contains(['[', ']']) {
+            continue;
+        }
+        seen = true;
+        if value.is_empty() {
+            return Err(validation_error(
+                format!(
+                    "Query param '{key}' must be a non-empty string — the reason label_key verbatim"
+                ),
+                "REASON_MALFORMED",
+            ));
+        }
+        out.insert(label, Value::string(value));
+    }
+    Ok(if seen { Some(out) } else { None })
+}
+
+/// UUID path-param guard — the wire uuid format or nothing.
+pub fn require_uuid_param(value: Option<&str>) -> Result<String, RouterError> {
+    let valid = value.map(|v| {
+        let hex = |c: char| c.is_ascii_hexdigit();
+        let parts: Vec<&str> = v.split('-').collect();
+        parts.len() == 5
+            && parts[0].len() == 8
+            && parts[1].len() == 4
+            && parts[2].len() == 4
+            && parts[3].len() == 4
+            && parts[4].len() == 12
+            && parts.iter().all(|p| p.chars().all(hex))
+    });
+    match (value, valid) {
+        (Some(v), Some(true)) => Ok(v.to_string()),
+        _ => Err(validation_error(
+            "Request validation failed",
+            "VALIDATION_ERROR",
+        )),
+    }
+}
+
+// ─── the entity service contract ────────────────────────────────────────────
+
+use futures_util::future::BoxFuture;
+use std::sync::Arc;
+
+type OpResult = Result<Value, RouterError>;
+/// Service closure invocation shape: positional args as they arrive in the
+/// reference invocation order, the future is the service's own.
+type ServiceClosure<A> = Arc<dyn Fn(A) -> BoxFuture<'static, OpResult> + Send + Sync>;
+
+/// The native mirror of the reference duck-typed entity service. Every op is
+/// optional exactly like the python attribute: capability-derived routes
+/// register on permission derivation, and calling a missing op fails the
+/// request — never a construction error (the reference would AttributeError
+/// the same way). Capability facts (clonable/auditable) and facets are the
+/// service's own, read by the meta assembly.
+#[derive(Clone, Default)]
+pub struct EntityService {
+    pub list: Option<ServiceClosure<Value>>,
+    pub get: Option<ServiceClosure<String>>,
+    pub create: Option<ServiceClosure<Value>>,
+    pub update: Option<ServiceClosure<(String, Value)>>,
+    pub delete: Option<ServiceClosure<(String, i64, Option<Value>)>>,
+    pub restore: Option<ServiceClosure<(String, i64, Option<Value>)>>,
+    pub purge: Option<ServiceClosure<(String, i64)>>,
+    pub duplicate: Option<ServiceClosure<Value>>,
+    pub bulk_delete: Option<ServiceClosure<(Value, Option<Value>)>>,
+    pub bulk_restore: Option<ServiceClosure<(Value, Option<Value>)>>,
+    pub bulk_update: Option<ServiceClosure<Value>>,
+    pub audit: Option<ServiceClosure<(String, i64, i64)>>,
+    pub audit_actors: Option<ServiceClosure<Value>>,
+    pub check_exists: Option<ServiceClosure<Value>>,
+    pub stream: Option<ServiceClosure<Value>>,
+    pub clonable: bool,
+    pub auditable: bool,
+    pub dict_facet: Option<Value>,
+    pub relation_facet: Option<Value>,
+}
+
+fn missing_op(entity: &str, op: &str) -> RouterError {
+    RouterError::Other(crate::http_server::PipelineError::generic(&format!(
+        "entity service for {entity} does not implement {op} — the route exists by permission derivation, the method does not"
+    )))
+}
+
+// ─── bulk body validators ───────────────────────────────────────────────────
+
+fn as_version(v: Option<&Value>) -> Option<i64> {
+    match v {
+        Some(Value::Number(n)) if n.fract() == 0.0 && *n >= 0.0 => Some(*n as i64),
+        Some(Value::BigInt(b)) => i64::try_from(b).ok().filter(|v| *v >= 0),
+        _ => None,
+    }
+}
+
+fn valid_uuid(s: &str) -> bool {
+    let hex = |c: char| c.is_ascii_hexdigit();
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 5
+        && parts[0].len() == 8
+        && parts[1].len() == 4
+        && parts[2].len() == 4
+        && parts[3].len() == 4
+        && parts[4].len() == 12
+        && parts.iter().all(|p| p.chars().all(hex))
+}
+
+/// parseBulkItems — { items: [{ uuid, version }] }, 1..100 rows, every uuid
+/// wire-valid and every version a non-negative integer.
+pub fn parse_bulk_items(body: &Value) -> Result<Vec<(String, i64)>, ValidatorThrow> {
+    let items = body.as_object().and_then(|o| o.get("items"));
+    let mut parsed: Vec<(String, i64)> = Vec::new();
+    if let Some(Value::Array(rows)) = items {
+        for row in rows {
+            let obj = row.as_object();
+            let uuid = obj
+                .and_then(|o| o.get("uuid"))
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
+            let version = as_version(obj.and_then(|o| o.get("version")));
+            parsed.push((uuid.unwrap_or_default(), version.unwrap_or(-1)));
+        }
+    }
+    let valid = !parsed.is_empty()
+        && parsed.len() <= 100
+        && parsed.iter().all(|(u, v)| valid_uuid(u) && *v >= 0);
+    if !valid {
+        return Err(ValidatorThrow {
+            message: "Body must be { items: [{ uuid, version }] } — 1..100 items".to_string(),
+            issues: None,
+        });
+    }
+    Ok(parsed)
+}
+
+fn throw_validation(message: impl Into<String>) -> ValidatorThrow {
+    ValidatorThrow {
+        message: message.into(),
+        issues: None,
+    }
+}
+
+/// parseBulkUpdate — bulk items plus a non-empty set object constrained to
+/// the bulk-editable allowlist when meta carries columns.
+pub fn parse_bulk_update(
+    body: &Value,
+    allowlist: Option<&std::collections::HashSet<String>>,
+) -> Result<Value, ValidatorThrow> {
+    parse_bulk_items(body)?;
+    let setobj = body.as_object().and_then(|o| o.get("set"));
+    let set_keys: Vec<String> = match setobj.and_then(Value::as_object) {
+        Some(o) if !o.is_empty() => o.keys().map(|k| k.to_string()).collect(),
+        _ => {
+            return Err(throw_validation(
+                "Body must carry a non-empty { set: { col: value } } object",
+            ));
+        }
+    };
+    if let Some(allow) = allowlist {
+        for k in &set_keys {
+            if !allow.contains(k) {
+                return Err(throw_validation(format!(
+                    "set.{k} is not a bulk-editable column (audited/managed/immutable/calculated, uid or version are excluded)"
+                )));
+            }
+        }
+    }
+    Ok(body.clone())
+}
+
+/// defaultDuplicateBody — { uuids: string[] }, 1..100 wire-valid uuids.
+pub fn default_duplicate_body(body: &Value) -> Result<Value, ValidatorThrow> {
+    let uuids = body.as_object().and_then(|o| o.get("uuids"));
+    let valid = match uuids {
+        Some(Value::Array(items)) => {
+            !items.is_empty()
+                && items.len() <= 100
+                && items
+                    .iter()
+                    .all(|u| u.as_str().map(valid_uuid).unwrap_or(false))
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(throw_validation(
+            "Body must be { uuids: string[] } — 1..100 uuids",
+        ));
+    }
+    Ok(body.clone())
+}
+
+// ─── check-exists machinery ─────────────────────────────────────────────────
+
+/// deriveCheckExistsGroups — unique-group key sets from the meta columns.
+pub fn derive_check_exists_groups(meta: &Value) -> Vec<std::collections::BTreeSet<String>> {
+    let mut groups: Vec<(String, std::collections::BTreeSet<String>)> = Vec::new();
+    if let Some(Value::Array(cols)) = meta.as_object().and_then(|o| o.get("columns")) {
+        for col in cols {
+            let key = col
+                .as_object()
+                .and_then(|c| c.get("key"))
+                .and_then(Value::as_str);
+            if let Some(Value::Array(uniques)) = col.as_object().and_then(|c| c.get("uniques")) {
+                for u in uniques {
+                    if let (Some(g), Some(k)) = (u.as_str(), key) {
+                        if let Some((_, set)) = groups.iter_mut().find(|(name, _)| name == g) {
+                            set.insert(k.to_string());
+                        } else {
+                            let mut set = std::collections::BTreeSet::new();
+                            set.insert(k.to_string());
+                            groups.push((g.to_string(), set));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    groups.into_iter().map(|(_, set)| set).collect()
+}
+
+// ─── the factory ────────────────────────────────────────────────────────────
+
+use crate::rpc_router::{RpcContext, RpcRoute, make_rpc_router_with_deps};
+
+fn handler_fn(
+    f: impl Fn(RpcContext) -> BoxFuture<'static, OpResult> + Send + Sync + 'static,
+) -> crate::rpc_router::RpcHandlerFn {
+    Arc::new(f)
+}
+
+fn param_lookup(ctx: &RpcContext, name: &str) -> Option<String> {
+    ctx.params
+        .iter()
+        .find(|(n, _)| n == name)
+        .and_then(|(_, v)| v.clone())
+}
+
+/// The schema validators the declaration may carry — custom parses run BEFORE
+/// the envelope/shape guards exactly like the reference; None means the raw
+/// body passes through.
+#[derive(Clone, Default)]
+pub struct EntitySchemas {
+    pub list_query: Option<Arc<dyn Fn(Value) -> Value + Send + Sync>>,
+    pub export_query: Option<Arc<dyn Fn(Value) -> Value + Send + Sync>>,
+    pub create_body: Option<Arc<dyn Fn(Value) -> Value + Send + Sync>>,
+    pub update_body: Option<Arc<dyn Fn(Value) -> Value + Send + Sync>>,
+}
+
+/// makeEntityRouter — builds the CRUD routes whose registration is
+/// permission-derived, composed onto the real rpc router. Construction-time
+/// fail-fast on invalid declarations — a misconfigured entity router never
+/// exists at runtime.
+pub fn make_entity_router(
+    cfg: &RouterConfig,
+    service: EntityService,
+    schemas: EntitySchemas,
+) -> Result<crate::http_server::RouteHandler, crate::rpc_router::ConstructionError> {
+    let entity_name = cfg.entity_name.clone();
+    let base = format!("/api/v1/entities/{entity_name}");
+
+    let perms_present =
+        |action: &str| -> bool { matches!(cfg.declared_perms(action), Some(Some(_))) };
+    let construction_error = |message: String| crate::rpc_router::ConstructionError {
+        type_name: "Error".to_string(),
+        message,
+    };
+
+    // export requires meta — the columns derive from it.
+    if perms_present("export") && !cfg.meta.as_object().is_some_and(|o| !o.is_empty()) {
+        return Err(construction_error(format!(
+            "entity-router[{entity_name}]: permissions.export requires \"meta\" — export columns derive from it"
+        )));
+    }
+    // authored chrome validated once at construction — overrides and customs.
+    if let Some(ov) = cfg
+        .meta
+        .as_object()
+        .and_then(|m| m.get("actions_overrides"))
+        .and_then(Value::as_object)
+    {
+        for (op, o) in ov.iter() {
+            let obj = o.as_object();
+            if let Some(err) = validate_action_chrome(
+                obj.and_then(|x| x.get("icon")).and_then(Value::as_str),
+                obj.and_then(|x| x.get("color")).and_then(Value::as_str),
+                obj.and_then(|x| x.get("variant")).and_then(Value::as_str),
+            ) {
+                return Err(construction_error(format!(
+                    "entity-router[{entity_name}] actions_overrides[\"{op}\"]: {err}"
+                )));
+            }
+        }
+    }
+    for c in &cfg.custom_ops {
+        if let Some(err) =
+            validate_action_chrome(c.icon.as_deref(), c.color.as_deref(), c.variant.as_deref())
+        {
+            return Err(construction_error(format!(
+                "entity-router[{entity_name}] custom_op \"{}\": {err}",
+                c.op
+            )));
+        }
+    }
+    // duplicate requires the clonable service fact.
+    let duplicate_configured = perms_present("duplicate");
+    if !service.clonable && duplicate_configured {
+        return Err(construction_error(format!(
+            "entity-router[{entity_name}]: duplicate configured but the service is not clonable — add the Clonable mixin to the entity class (or remove the duplicate config)"
+        )));
+    }
+
+    let service = Arc::new(service);
+    let mut registered: Vec<String> = Vec::new();
+    let mut routes: Vec<RpcRoute> = Vec::new();
+
+    // push — permission-derived registration. None means never a route.
+    macro_rules! push {
+        ($action:expr, $method:expr, $path:expr, $handler:expr) => {{
+            if let Some(perms) = op_permissions(cfg, $action) {
+                registered.push($action.to_string());
+                let route = RpcRoute::new($method, $path, handler_fn($handler))
+                    .and_then(|r| r.auth("user"))
+                    .map_err(|e| construction_error(e.message))?
+                    .permissions(perms);
+                routes.push(route);
+            }
+        }};
+    }
+    macro_rules! push_with_body {
+        ($action:expr, $method:expr, $path:expr, $handler:expr, $validator:expr) => {{
+            if let Some(perms) = op_permissions(cfg, $action) {
+                registered.push($action.to_string());
+                let route = RpcRoute::new($method, $path, handler_fn($handler))
+                    .and_then(|r| r.auth("user"))
+                    .map_err(|e| construction_error(e.message))?
+                    .permissions(perms)
+                    .body($validator);
+                routes.push(route);
+            }
+        }};
+    }
+
+    // meta — the serving assembly derives from the ACTUAL registrations. The
+    // registered set is finalized after every push below, before the router
+    // composes: the share indirection lets the handler observe the final set
+    // at request time, never a construction-time snapshot.
+    let registered_share = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    if cfg.meta.as_object().is_some() {
+        let assembly_cfg = RouterConfig {
+            entity_name: cfg.entity_name.clone(),
+            service_auditable: service.auditable,
+            service_clonable: service.clonable,
+            permissions: cfg.permissions.clone(),
+            duplicate_disabled: cfg.duplicate_disabled,
+            meta: cfg.meta.clone(),
+            custom_ops: clone_custom_ops(cfg),
+            dict_facet: service.dict_facet.clone(),
+            relation_facet: service.relation_facet.clone(),
+        };
+        let rs = registered_share.clone();
+        let ac = std::sync::Arc::new(assembly_cfg);
+        push!("meta", "GET", &format!("{base}/meta"), move |_ctx| {
+            let ac = ac.clone();
+            let rs = rs.clone();
+            Box::pin(async move {
+                let registered = rs.lock().expect("registered share").clone();
+                assemble_meta(&ac, &registered)
+                    .map_err(|e| RouterError::Other(crate::http_server::PipelineError::generic(&e)))
+            }) as BoxFuture<'static, OpResult>
+        });
+    }
+
+    // list — bracket-notation query parse, echo-verbatim.
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        let list_query_schema = schemas.list_query.clone();
+        push!("list", "GET", &format!("{base}/list"), move |ctx| {
+            let svc = svc.clone();
+            let entity = entity.clone();
+            let list_query_schema = list_query_schema.clone();
+            Box::pin(async move {
+                let parsed = parse_bracket_query(&ctx.query_pairs);
+                let q = match &list_query_schema {
+                    Some(v) => v(parsed),
+                    None => parsed,
+                };
+                match &svc.list {
+                    Some(op) => op(q).await,
+                    None => Err(missing_op(&entity, "list")),
+                }
+            }) as BoxFuture<'static, OpResult>
+        });
+    }
+
+    // audit — capability-gated read of the audit trail.
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        push!("audit", "GET", &format!("{base}/:uuid/audit"), move |ctx| {
+            let svc = svc.clone();
+            let entity = entity.clone();
+            Box::pin(async move {
+                let uuid = require_uuid_param(param_lookup(&ctx, "uuid").as_deref())?;
+                let parsed = parse_bracket_query(&ctx.query_pairs);
+                let num = |key: &str| -> Option<f64> {
+                    parsed
+                        .as_object()
+                        .and_then(|o| o.get(key))
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<f64>().ok())
+                };
+                let page = num("page")
+                    .map(|p| p as i64)
+                    .filter(|p| *p >= 1)
+                    .unwrap_or(1);
+                let limit = num("limit")
+                    .map(|l| l as i64)
+                    .filter(|l| *l >= 1)
+                    .unwrap_or(50)
+                    .min(50);
+                match &svc.audit {
+                    Some(op) => op((uuid, page, limit)).await,
+                    None => Err(missing_op(&entity, "audit")),
+                }
+            }) as BoxFuture<'static, OpResult>
+        });
+    }
+
+    // get — single by uuid.
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        push!("get", "GET", &format!("{base}/:uuid"), move |ctx| {
+            let svc = svc.clone();
+            let entity = entity.clone();
+            Box::pin(async move {
+                let uuid = require_uuid_param(param_lookup(&ctx, "uuid").as_deref())?;
+                match &svc.get {
+                    Some(op) => op(uuid).await,
+                    None => Err(missing_op(&entity, "get")),
+                }
+            }) as BoxFuture<'static, OpResult>
+        });
+    }
+
+    // create — 201 with the created body verbatim, never the success envelope.
+    let envelope_validator = |schema: Option<Arc<dyn Fn(Value) -> Value + Send + Sync>>| -> crate::rpc_router::BodyValidatorFn {
+        Arc::new(move |raw: Value| {
+            let validated = match &schema {
+                Some(v) => v(raw),
+                None => raw,
+            };
+            let has_entity = validated
+                .as_object()
+                .map(|o| o.get("entity").is_some())
+                .unwrap_or(false);
+            if !has_entity {
+                return Err(ValidatorThrow {
+                    message: "Body must be the { entity } envelope".to_string(),
+                    issues: None,
+                });
+            }
+            Ok(validated)
+        })
+    };
+
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        push_with_body!(
+            "create",
+            "POST",
+            &base,
+            move |ctx| {
+                let svc = svc.clone();
+                let entity = entity.clone();
+                Box::pin(async move {
+                    let body_entity = ctx
+                        .body
+                        .as_object()
+                        .and_then(|o| o.get("entity"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    match &svc.create {
+                        Some(op) => {
+                            let created = op(body_entity).await?;
+                            // the reference writes res directly: 201 + the created
+                            // json — the control-response shape is the byte-exact
+                            // wire mirror, never the success envelope.
+                            Ok(Value::object([
+                                ("_control".to_string(), Value::string("response")),
+                                ("status".to_string(), Value::Number(201.0)),
+                                ("body".to_string(), created),
+                            ]))
+                        }
+                        None => Err(missing_op(&entity, "create")),
+                    }
+                }) as BoxFuture<'static, OpResult>
+            },
+            envelope_validator(schemas.create_body.clone())
+        );
+    }
+
+    // update — envelope-validated entity replacement.
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        push_with_body!(
+            "update",
+            "PUT",
+            &format!("{base}/:uuid"),
+            move |ctx| {
+                let svc = svc.clone();
+                let entity = entity.clone();
+                Box::pin(async move {
+                    let uuid = require_uuid_param(param_lookup(&ctx, "uuid").as_deref())?;
+                    let body_entity = ctx
+                        .body
+                        .as_object()
+                        .and_then(|o| o.get("entity"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    match &svc.update {
+                        Some(op) => op((uuid, body_entity)).await,
+                        None => Err(missing_op(&entity, "update")),
+                    }
+                }) as BoxFuture<'static, OpResult>
+            },
+            envelope_validator(schemas.update_body.clone())
+        );
+    }
+
+    // delete — version-guarded with first-class reasons.
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        push!("delete", "DELETE", &format!("{base}/:uuid"), move |ctx| {
+            let svc = svc.clone();
+            let entity = entity.clone();
+            Box::pin(async move {
+                let uuid = require_uuid_param(param_lookup(&ctx, "uuid").as_deref())?;
+                let version = require_version(&ctx.query)?;
+                let reasons = parse_reasons(&ctx.query_pairs)?.map(Value::Object);
+                match &svc.delete {
+                    Some(op) => op((uuid, version, reasons)).await,
+                    None => Err(missing_op(&entity, "delete")),
+                }
+            }) as BoxFuture<'static, OpResult>
+        });
+    }
+
+    // restore — same guard shape as delete.
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        push!(
+            "restore",
+            "POST",
+            &format!("{base}/:uuid/restore"),
+            move |ctx| {
+                let svc = svc.clone();
+                let entity = entity.clone();
+                Box::pin(async move {
+                    let uuid = require_uuid_param(param_lookup(&ctx, "uuid").as_deref())?;
+                    let version = require_version(&ctx.query)?;
+                    let reasons = parse_reasons(&ctx.query_pairs)?.map(Value::Object);
+                    match &svc.restore {
+                        Some(op) => op((uuid, version, reasons)).await,
+                        None => Err(missing_op(&entity, "restore")),
+                    }
+                }) as BoxFuture<'static, OpResult>
+            }
+        );
+    }
+
+    // purge — the hard delete, version-guarded, never reasoned.
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        push!(
+            "purge",
+            "DELETE",
+            &format!("{base}/:uuid/purge"),
+            move |ctx| {
+                let svc = svc.clone();
+                let entity = entity.clone();
+                Box::pin(async move {
+                    let uuid = require_uuid_param(param_lookup(&ctx, "uuid").as_deref())?;
+                    let version = require_version(&ctx.query)?;
+                    match &svc.purge {
+                        Some(op) => op((uuid, version)).await,
+                        None => Err(missing_op(&entity, "purge")),
+                    }
+                }) as BoxFuture<'static, OpResult>
+            }
+        );
+    }
+
+    // duplicate/bulk planes — registered by permission derivation exactly like
+    // the reference; the deep validation is ported, the echo fixture never
+    // exercises it here.
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        push_with_body!(
+            "duplicate",
+            "POST",
+            &format!("{base}/duplicate"),
+            move |ctx| {
+                let svc = svc.clone();
+                let entity = entity.clone();
+                Box::pin(async move {
+                    let uuids = ctx
+                        .body
+                        .as_object()
+                        .and_then(|o| o.get("uuids"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    match &svc.duplicate {
+                        Some(op) => op(uuids).await,
+                        None => Err(missing_op(&entity, "duplicate")),
+                    }
+                }) as BoxFuture<'static, OpResult>
+            },
+            Arc::new(|raw: Value| default_duplicate_body(&raw).map(|_| raw))
+                as crate::rpc_router::BodyValidatorFn
+        );
+    }
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        push_with_body!(
+            "bulkDelete",
+            "POST",
+            &format!("{base}/bulk-delete"),
+            move |ctx| {
+                let svc = svc.clone();
+                let entity = entity.clone();
+                Box::pin(async move {
+                    let reasons = parse_reasons(&ctx.query_pairs)?.map(Value::Object);
+                    match &svc.bulk_delete {
+                        Some(op) => op((ctx.body.clone(), reasons)).await,
+                        None => Err(missing_op(&entity, "bulk_delete")),
+                    }
+                }) as BoxFuture<'static, OpResult>
+            },
+            Arc::new(|raw: Value| parse_bulk_items(&raw).map(|_| raw))
+                as crate::rpc_router::BodyValidatorFn
+        );
+    }
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        push_with_body!(
+            "bulkRestore",
+            "POST",
+            &format!("{base}/bulk-restore"),
+            move |ctx| {
+                let svc = svc.clone();
+                let entity = entity.clone();
+                Box::pin(async move {
+                    let reasons = parse_reasons(&ctx.query_pairs)?.map(Value::Object);
+                    match &svc.bulk_restore {
+                        Some(op) => op((ctx.body.clone(), reasons)).await,
+                        None => Err(missing_op(&entity, "bulk_restore")),
+                    }
+                }) as BoxFuture<'static, OpResult>
+            },
+            Arc::new(|raw: Value| parse_bulk_items(&raw).map(|_| raw))
+                as crate::rpc_router::BodyValidatorFn
+        );
+    }
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        let allowlist: Option<std::collections::HashSet<String>> = cfg
+            .meta
+            .as_object()
+            .and_then(|m| m.get("columns"))
+            .and_then(|c| match c {
+                Value::Array(cols) => Some(cols),
+                _ => None,
+            })
+            .map(|cols| {
+                let uid = cfg
+                    .meta
+                    .as_object()
+                    .and_then(|m| m.get("uid"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("uuid");
+                cols.iter()
+                    .filter_map(|c| {
+                        let obj = c.as_object()?;
+                        let key = obj.get("key").and_then(Value::as_str)?;
+                        let excluded = obj.get("audited").and_then(Value::as_bool) == Some(true)
+                            || obj.get("managed").and_then(Value::as_bool) == Some(true)
+                            || obj.get("immutable").and_then(Value::as_bool) == Some(true)
+                            || obj.get("kind").is_some_and(|k| !matches!(k, Value::Null))
+                            || key == uid
+                            || key == "version";
+                        if excluded {
+                            None
+                        } else {
+                            Some(key.to_string())
+                        }
+                    })
+                    .collect()
+            });
+        push_with_body!(
+            "bulkUpdate",
+            "POST",
+            &format!("{base}/bulk-update"),
+            move |ctx| {
+                let svc = svc.clone();
+                let entity = entity.clone();
+                Box::pin(async move {
+                    let items = ctx
+                        .body
+                        .as_object()
+                        .and_then(|o| o.get("items"))
+                        .cloned()
+                        .unwrap_or(Value::Array(vec![]));
+                    let setobj = ctx
+                        .body
+                        .as_object()
+                        .and_then(|o| o.get("set"))
+                        .cloned()
+                        .unwrap_or(Value::object([]));
+                    let merged = if let (Value::Array(rows), Value::Object(set)) = (&items, &setobj)
+                    {
+                        Value::Array(
+                            rows.iter()
+                                .map(|row| {
+                                    if let Value::Object(r) = row {
+                                        let mut m = r.clone();
+                                        for (k, v) in set.iter() {
+                                            m.insert(k, v.clone());
+                                        }
+                                        Value::Object(m)
+                                    } else {
+                                        row.clone()
+                                    }
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        items
+                    };
+                    match &svc.bulk_update {
+                        Some(op) => op(merged).await,
+                        None => Err(missing_op(&entity, "bulk_update")),
+                    }
+                }) as BoxFuture<'static, OpResult>
+            },
+            Arc::new(move |raw: Value| parse_bulk_update(&raw, allowlist.as_ref()).map(|_| raw))
+                as crate::rpc_router::BodyValidatorFn
+        );
+    }
+
+    // export — registration only in this surface; the streaming engine is the
+    // export surface's own, never exercised by crud-core vectors.
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        push!("export", "GET", &format!("{base}/export"), move |ctx| {
+            let svc = svc.clone();
+            let entity = entity.clone();
+            Box::pin(async move {
+                let parsed = parse_bracket_query(&ctx.query_pairs);
+                let file_type = parsed
+                    .as_object()
+                    .and_then(|o| o.get("file_type"))
+                    .and_then(Value::as_str);
+                if !matches!(file_type, Some("csv") | Some("xlsx") | Some("html")) {
+                    return Err(RouterError::Validation(ValidationError {
+                        message: "Query param 'file_type' must be csv|xlsx|html".to_string(),
+                        internal_code: "VALIDATION_ERROR".to_string(),
+                        extra: None,
+                    }));
+                }
+                let _ = svc;
+                Err(missing_op(&entity, "export-stream"))
+            }) as BoxFuture<'static, OpResult>
+        });
+    }
+
+    // finalize the meta registration snapshot before composing — every push
+    // above has already run; no request can arrive before the router exists.
+    *registered_share.lock().expect("registered share") = registered.clone();
+
+    make_rpc_router_with_deps(routes, None).map_err(|e| construction_error(e.message))
+}
+
+fn clone_custom_ops(cfg: &RouterConfig) -> Vec<CustomOp> {
+    cfg.custom_ops
+        .iter()
+        .map(|c| CustomOp {
+            op: c.op.clone(),
+            method: c.method.clone(),
+            path: c.path.clone(),
+            permissions: c.permissions.clone(),
+            crud_action: c.crud_action.clone(),
+            label_key: c.label_key.clone(),
+            icon: c.icon.clone(),
+            color: c.color.clone(),
+            variant: c.variant.clone(),
+            confirm_key: c.confirm_key.clone(),
+            busy_key: c.busy_key.clone(),
+        })
         .collect()
 }
