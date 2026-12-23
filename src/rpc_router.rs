@@ -285,6 +285,11 @@ pub struct RpcRoute {
     pub body: Option<BodyValidatorFn>,
     pub raw_body: bool,
     pub traffic: Option<Value>,
+    /// The user_key extractor IS a callable in the reference declaration —
+    /// Value cannot carry closures, so the slot lives here natively. The
+    /// validation counts it as the user_key declaration exactly like the
+    /// reference reading traffic.user_key.
+    pub traffic_user_key_extractor: Option<UserKeyExtractorFn>,
     pub mfa: Option<Value>,
     pub streaming: Option<String>,
     pub body_format: Option<String>,
@@ -302,6 +307,7 @@ impl RpcRoute {
             body: None,
             raw_body: false,
             traffic: None,
+            traffic_user_key_extractor: None,
             mfa: None,
             streaming: None,
             body_format: None,
@@ -399,6 +405,21 @@ fn traffic_get<'a>(traffic: Option<&'a Value>, key: &str) -> Option<&'a Value> {
     traffic.and_then(|t| t.as_object()).and_then(|o| o.get(key))
 }
 
+fn derive_traffic_class(route: &RpcRoute) -> String {
+    traffic_get(route.traffic.as_ref(), "class")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if route.auth == "public" {
+                "auth-public".to_string()
+            } else if route.auth == "api_key" {
+                "internal".to_string()
+            } else {
+                "authed".to_string()
+            }
+        })
+}
+
 fn validate_traffic_declaration(route: &RpcRoute) -> Result<(), ConstructionError> {
     let traffic = route.traffic.as_ref();
     let default_class = if route.auth == "public" {
@@ -417,7 +438,8 @@ fn validate_traffic_declaration(route: &RpcRoute) -> Result<(), ConstructionErro
             route.method, route.path
         )));
     }
-    let user_key = traffic_get(traffic, "user_key").is_some();
+    let user_key =
+        route.traffic_user_key_extractor.is_some() || traffic_get(traffic, "user_key").is_some();
     let ip_only = matches!(traffic_get(traffic, "ip_only"), Some(Value::Bool(true)));
     let exempt_reason = traffic_get(traffic, "exempt_reason").is_some();
     if traffic_class == "exempt" {
@@ -484,12 +506,37 @@ struct CompiledRoute {
 /// construction failure), the INNER is the runtime resolution — a present
 /// key whose resolution yields nothing produces the runtime 500
 /// AUTH_NOT_INITIALIZED, never a construction error.
+/// Extractor closure for traffic user-key keying — receives the extraction
+/// input object {body, headers, cookies, query, params} and returns the
+/// credential keying token: Ok(None) or Err falls back to ip-only counting,
+/// exactly like the reference (extractor failure is inner-caught, logged
+/// once, never a denial).
+pub type UserKeyExtractorFn =
+    std::sync::Arc<dyn Fn(&Value) -> Result<Option<String>, String> + Send + Sync>;
+
+/// Async port closure shape for the traffic rate-limit infrastructure —
+/// consume returns the verdict object {allowed, retry_after_sec}; reward is
+/// fire-and-forget. Both are the infrastructure lane behind the port.
+pub type TrafficPortFn = std::sync::Arc<
+    dyn Fn(Value) -> futures_util::future::BoxFuture<'static, Result<Value, String>> + Send + Sync,
+>;
+
+#[derive(Clone)]
+pub struct TrafficPort {
+    pub consume: TrafficPortFn,
+    pub reward: TrafficPortFn,
+}
+
 #[derive(Clone, Default)]
 pub struct RouterDeps {
     pub api_key_port: Option<Option<crate::api_key::ApiKeyPort>>,
     /// Consume port for MFA action authorizations — when absent the default
     /// is honestly unavailable (transient 503), never a silent denial.
     pub mfa_consume: Option<crate::mfa_step_up::MfaConsumeFn>,
+    /// Traffic rate-limit port — when absent the chain degrades fail-open,
+    /// exactly like the reference raising "traffic port is not initialized"
+    /// inside the fail-open try.
+    pub traffic_port: Option<TrafficPort>,
 }
 
 pub fn make_rpc_router(
@@ -554,6 +601,45 @@ pub fn make_rpc_router_with_deps(
         })
             as BoxFuture<'static, Result<(HttpResponse, bool), crate::http_server::PipelineError>>
     }))
+}
+
+/// urlencoded form decoding — python parse_qsl semantics: '+' decodes to
+/// space before percent-decoding, blank values are kept.
+fn form_decode(input: &str) -> String {
+    percent_decode(&input.replace('+', " "))
+}
+
+async fn maybe_reward_traffic(
+    traffic_input: &Option<Value>,
+    route: &RpcRoute,
+    deps: &Option<RouterDeps>,
+    res: &HttpResponse,
+) {
+    let Some(input) = traffic_input else {
+        return;
+    };
+    let has_user_key = input
+        .as_object()
+        .and_then(|o| o.get("user_key"))
+        .map(|v| matches!(v, Value::Str(s) if !s.is_empty()))
+        .unwrap_or(false);
+    if !has_user_key {
+        return;
+    }
+    let suppressed = matches!(
+        traffic_get(route.traffic.as_ref(), "success_reward"),
+        Some(Value::Bool(false))
+    );
+    if suppressed {
+        return;
+    }
+    let status_ok = res.status.map(|s| (200..300).contains(&s)).unwrap_or(false);
+    if !status_ok || !res.ended {
+        return;
+    }
+    if let Some(port) = deps.as_ref().and_then(|d| d.traffic_port.clone()) {
+        let _ = (port.reward)(input.clone()).await;
+    }
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -624,6 +710,181 @@ async fn dispatch(
 
     let route = &entry.route;
     let outcome: Result<(), RouterError> = async {
+        // ── Traffic enforcement runs FIRST in the mandatory chain, before
+        // auth — and only for the auth-public class; every other class is
+        // deferred in the reference itself (never consumed). Fail-open is
+        // contractual: any failure inside the chain — extraction input
+        // build, config validation, port failure — never denies a request;
+        // the explicit deny verdict is the only denial path.
+        let traffic_class = derive_traffic_class(route);
+        let mut traffic_input: Option<Value> = None;
+        if traffic_class == "auth-public" {
+            let mut denied = false;
+            'chain: {
+                let mut user_key: Option<String> = None;
+                if let Some(extractor) = &route.traffic_user_key_extractor {
+                    let raw_text = if req.body.is_empty() {
+                        String::new()
+                    } else {
+                        match String::from_utf8(req.body.clone()) {
+                            Ok(text) => text,
+                            Err(_) => break 'chain,
+                        }
+                    };
+                    let mut parsed_body: Option<Value> = None;
+                    let mut body_undefined = true;
+                    if !raw_text.is_empty() {
+                        if let Ok(v) = ext_json_parse(&raw_text) {
+                            parsed_body = Some(v);
+                            body_undefined = false;
+                        }
+                        // body_format:"form" keying visibility — the canonical
+                        // OAuth shape is urlencoded, never JSON; mirrors the
+                        // validation-stage condition byte-for-byte.
+                        if body_undefined
+                            && route.body_format.as_deref() == Some("form")
+                            && !req
+                                .headers
+                                .get("content-type")
+                                .map(|ct| ct.contains("json"))
+                                .unwrap_or(false)
+                        {
+                            let mut form = OrderedObject::new();
+                            for pair in raw_text.split('&') {
+                                if pair.is_empty() {
+                                    continue;
+                                }
+                                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                                form.insert(form_decode(name), Value::string(form_decode(value)));
+                            }
+                            parsed_body = Some(Value::Object(form));
+                            body_undefined = false;
+                        }
+                    }
+                    let body_for_extractor = if body_undefined {
+                        Value::Null
+                    } else {
+                        parsed_body.unwrap_or(Value::Null)
+                    };
+                    let mut headers_obj = OrderedObject::new();
+                    for (k, v) in &req.headers {
+                        headers_obj.insert(k.clone(), Value::string(v));
+                    }
+                    let mut cookies_obj = OrderedObject::new();
+                    if let Some(cookie) = req.headers.get("cookie") {
+                        for part in cookie.split(';') {
+                            let (name, _, value) = {
+                                let mut it = part.splitn(2, '=');
+                                (it.next().unwrap_or(""), "", it.next().unwrap_or(""))
+                            };
+                            if !name.trim().is_empty() {
+                                cookies_obj.insert(name.trim(), Value::string(value.trim()));
+                            }
+                        }
+                    }
+                    let query_str = req.target.split('?').nth(1).unwrap_or("");
+                    let mut query_obj = OrderedObject::new();
+                    for (k, v) in parse_query(query_str) {
+                        query_obj.insert(k, Value::string(v));
+                    }
+                    let mut params_obj = OrderedObject::new();
+                    if let Some(caps) = entry.regex.captures(path) {
+                        for (i, name) in entry.param_names.iter().enumerate() {
+                            let v = caps
+                                .get(i + 1)
+                                .map(|m| Value::string(m.as_str()))
+                                .unwrap_or(Value::Null);
+                            params_obj.insert(name.clone(), v);
+                        }
+                    }
+                    let extraction_input = Value::object([
+                        ("body".to_string(), body_for_extractor),
+                        ("headers".to_string(), Value::Object(headers_obj)),
+                        ("cookies".to_string(), Value::Object(cookies_obj)),
+                        ("query".to_string(), Value::Object(query_obj)),
+                        ("params".to_string(), Value::Object(params_obj)),
+                    ]);
+                    // Extractor failure is inner-caught — warn-once in the
+                    // reference, ip-only fallback here; never chain-fatal.
+                    match extractor(&extraction_input) {
+                        Ok(Some(key)) if !key.is_empty() => user_key = Some(key),
+                        _ => user_key = None,
+                    }
+                }
+                let shared = match crate::shared_config::get_shared_config() {
+                    Ok(v) => v,
+                    Err(_) => break 'chain,
+                };
+                let config = match crate::traffic::read_security_rate_limit_config(&shared) {
+                    Ok(c) => c,
+                    Err(_) => break 'chain,
+                };
+                let ip = crate::traffic::derive_traffic_ip_key(
+                    req.remote_addr.as_deref(),
+                    req.headers.get("x-forwarded-for").map(|s| s.as_str()),
+                    &config,
+                );
+                let input = Value::object([
+                    (
+                        "traffic_class".to_string(),
+                        Value::string(traffic_class.clone()),
+                    ),
+                    (
+                        "route_pattern".to_string(),
+                        Value::string(format!("{} {}", route.method, route.path)),
+                    ),
+                    ("ip_key".to_string(), Value::string(ip.ip_key)),
+                    (
+                        "user_key".to_string(),
+                        match &user_key {
+                            Some(k) => Value::string(k),
+                            None => Value::Null,
+                        },
+                    ),
+                ]);
+                traffic_input = Some(input.clone());
+                let Some(port) = deps.as_ref().and_then(|d| d.traffic_port.clone()) else {
+                    break 'chain;
+                };
+                if let Ok(verdict) = (port.consume)(input).await {
+                    let allowed = verdict
+                        .as_object()
+                        .and_then(|o| o.get("allowed"))
+                        .and_then(|v| match v {
+                            Value::Bool(b) => Some(*b),
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    if !allowed {
+                        let retry = verdict
+                            .as_object()
+                            .and_then(|o| o.get("retry_after_sec"))
+                            .map(|v| match v {
+                                Value::Number(n) => format!("{}", *n as i64),
+                                Value::Str(s) => s.clone(),
+                                _ => "None".to_string(),
+                            })
+                            .unwrap_or_else(|| "None".to_string());
+                        res.headers.push(("Retry-After".to_string(), retry));
+                        send_router_rfc_error(
+                            res,
+                            429,
+                            "Too Many Requests",
+                            "Rate limit exceeded",
+                            Some("rate_limited"),
+                            Some(path),
+                            Some("MEDIUM"),
+                            None,
+                        );
+                        denied = true;
+                    }
+                }
+            }
+            if denied {
+                return Ok(());
+            }
+        }
+
         // ── Mandatory middleware chain: auth resolution THEN RBAC enforce,
         // before the body parse — auth-public routes skip by construction.
         // Traffic enforcement and MFA live in the same chain order as the
@@ -868,6 +1129,11 @@ async fn dispatch(
                 res.end(ext_json_stringify(&result, None).as_bytes());
             }
         }
+        // Success reward — the rate-limit user bucket resets on a 2xx with
+        // an extracted user_key unless the declaration suppresses it (designs
+        // answering 200 {"verified":false}). Reward failure is fail-open,
+        // never a denial.
+        maybe_reward_traffic(&traffic_input, route, deps, res).await;
         Ok(())
     }
     .await;
