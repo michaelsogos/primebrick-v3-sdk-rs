@@ -17,6 +17,7 @@ pub mod rbac;
 pub mod rpc_router;
 pub mod service_registrar;
 pub mod shared_config;
+pub mod sse_writer;
 
 #[cfg(test)]
 mod tests {
