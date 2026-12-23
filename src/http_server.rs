@@ -97,6 +97,11 @@ pub struct HttpRequest {
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
     pub path: String,
+    /// The peer socket address as seen by the transport edge — the traffic
+    /// chain's ip-key derivation input. None when the transport cannot
+    /// provide it; the derivation canonicalizes that to "unknown" exactly
+    /// like the reference.
+    pub remote_addr: Option<String>,
 }
 
 impl HttpRequest {
@@ -113,6 +118,7 @@ impl HttpRequest {
             headers,
             body,
             path,
+            remote_addr: None,
         }
     }
 }
@@ -363,12 +369,13 @@ pub async fn handle_request(config: &ServerConfig, req: &mut HttpRequest, res: &
     }
 
     if let Some(handler) = &config.route_handler {
-        let req_clone = HttpRequest::new(
+        let mut req_clone = HttpRequest::new(
             &req.method,
             &req.target,
             req.headers.clone(),
             req.body.clone(),
         );
+        req_clone.remote_addr = req.remote_addr.clone();
         let res_shell = HttpResponse::default();
         match handler(req_clone, res_shell).await {
             Ok((handled_res, handled)) => {
@@ -451,39 +458,46 @@ pub async fn create_http_server(
     config: ServerConfig,
 ) -> Result<MicroserviceHttpServer, String> {
     let config = Arc::new(config);
-    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
-        let config = config.clone();
-        async move {
-            let method = req.method().to_string();
-            let target = req
-                .uri()
-                .path_and_query()
-                .map(|pq| pq.as_str().to_string())
-                .unwrap_or_else(|| req.uri().path().to_string());
-            let mut headers = HashMap::new();
-            for (name, value) in req.headers() {
-                if let Ok(v) = value.to_str() {
-                    headers.insert(name.as_str().to_lowercase(), v.to_string());
+    let app = axum::Router::new().fallback(
+        move |axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<
+            std::net::SocketAddr,
+        >,
+              req: axum::extract::Request| {
+            let config = config.clone();
+            async move {
+                let remote_addr = addr.ip().to_string();
+                let method = req.method().to_string();
+                let target = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| req.uri().path().to_string());
+                let mut headers = HashMap::new();
+                for (name, value) in req.headers() {
+                    if let Ok(v) = value.to_str() {
+                        headers.insert(name.as_str().to_lowercase(), v.to_string());
+                    }
                 }
-            }
-            let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
-                Ok(b) => b.to_vec(),
-                Err(_) => Vec::new(),
-            };
-            let mut http_req = HttpRequest::new(&method, &target, headers, body);
-            let mut http_res = HttpResponse::default();
-            handle_request(&config, &mut http_req, &mut http_res).await;
+                let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
+                    Ok(b) => b.to_vec(),
+                    Err(_) => Vec::new(),
+                };
+                let mut http_req = HttpRequest::new(&method, &target, headers, body);
+                http_req.remote_addr = Some(remote_addr);
+                let mut http_res = HttpResponse::default();
+                handle_request(&config, &mut http_req, &mut http_res).await;
 
-            let status = http_res.status.unwrap_or(500);
-            let mut builder = axum::response::Response::builder().status(status);
-            for (k, v) in &http_res.headers {
-                builder = builder.header(k, v);
+                let status = http_res.status.unwrap_or(500);
+                let mut builder = axum::response::Response::builder().status(status);
+                for (k, v) in &http_res.headers {
+                    builder = builder.header(k, v);
+                }
+                builder
+                    .body(axum::body::Body::from(http_res.body))
+                    .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
             }
-            builder
-                .body(axum::body::Body::from(http_res.body))
-                .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
-        }
-    });
+        },
+    );
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
@@ -491,11 +505,14 @@ pub async fn create_http_server(
     let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = rx.await;
-            })
-            .await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = rx.await;
+        })
+        .await;
     });
     Ok(MicroserviceHttpServer {
         port: bound_port,
