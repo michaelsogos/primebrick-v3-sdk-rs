@@ -783,9 +783,10 @@ fn valid_uuid(s: &str) -> bool {
 
 /// parseBulkItems — { items: [{ uuid, version }] }, 1..100 rows, every uuid
 /// wire-valid and every version a non-negative integer.
-pub fn parse_bulk_items(body: &Value) -> Result<Vec<(String, i64)>, ValidatorThrow> {
+pub fn parse_bulk_items(body: &Value) -> Result<Value, ValidatorThrow> {
     let items = body.as_object().and_then(|o| o.get("items"));
-    let mut parsed: Vec<(String, i64)> = Vec::new();
+    let mut parsed: Vec<Value> = Vec::new();
+    let mut valid_rows = true;
     if let Some(Value::Array(rows)) = items {
         for row in rows {
             let obj = row.as_object();
@@ -794,19 +795,25 @@ pub fn parse_bulk_items(body: &Value) -> Result<Vec<(String, i64)>, ValidatorThr
                 .and_then(Value::as_str)
                 .map(|s| s.to_string());
             let version = as_version(obj.and_then(|o| o.get("version")));
-            parsed.push((uuid.unwrap_or_default(), version.unwrap_or(-1)));
+            match (&uuid, version) {
+                (Some(u), Some(v)) if valid_uuid(u) => {
+                    let mut row_out = OrderedObject::new();
+                    row_out.insert("uuid", Value::string(u.clone()));
+                    row_out.insert("version", Value::Number(v as f64));
+                    parsed.push(Value::Object(row_out));
+                }
+                _ => valid_rows = false,
+            }
         }
     }
-    let valid = !parsed.is_empty()
-        && parsed.len() <= 100
-        && parsed.iter().all(|(u, v)| valid_uuid(u) && *v >= 0);
+    let valid = valid_rows && !parsed.is_empty() && parsed.len() <= 100;
     if !valid {
         return Err(ValidatorThrow {
             message: "Body must be { items: [{ uuid, version }] } — 1..100 items".to_string(),
             issues: None,
         });
     }
-    Ok(parsed)
+    Ok(Value::Array(parsed))
 }
 
 fn throw_validation(message: impl Into<String>) -> ValidatorThrow {
@@ -822,7 +829,7 @@ pub fn parse_bulk_update(
     body: &Value,
     allowlist: Option<&std::collections::HashSet<String>>,
 ) -> Result<Value, ValidatorThrow> {
-    parse_bulk_items(body)?;
+    let normalized_items = parse_bulk_items(body)?;
     let setobj = body.as_object().and_then(|o| o.get("set"));
     let set_keys: Vec<String> = match setobj.and_then(Value::as_object) {
         Some(o) if !o.is_empty() => o.keys().map(|k| k.to_string()).collect(),
@@ -841,7 +848,10 @@ pub fn parse_bulk_update(
             }
         }
     }
-    Ok(body.clone())
+    let mut out = OrderedObject::new();
+    out.insert("items", normalized_items);
+    out.insert("set", setobj.cloned().unwrap_or(Value::Null));
+    Ok(Value::Object(out))
 }
 
 /// defaultDuplicateBody — { uuids: string[] }, 1..100 wire-valid uuids.
@@ -862,7 +872,9 @@ pub fn default_duplicate_body(body: &Value) -> Result<Value, ValidatorThrow> {
             "Body must be { uuids: string[] } — 1..100 uuids",
         ));
     }
-    Ok(body.clone())
+    let mut out = OrderedObject::new();
+    out.insert("uuids", uuids.cloned().unwrap_or(Value::Array(vec![])));
+    Ok(Value::Object(out))
 }
 
 // ─── check-exists machinery ─────────────────────────────────────────────────
@@ -892,6 +904,138 @@ pub fn derive_check_exists_groups(meta: &Value) -> Vec<std::collections::BTreeSe
         }
     }
     groups.into_iter().map(|(_, set)| set).collect()
+}
+
+/// python truthiness over the closed Value model — `not exists` in the
+/// reference inverts the service boolean; every non-empty/nonzero value is
+/// truthy exactly like python.
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => *n != 0.0,
+        // in-range zero is exactly zero; out-of-range is nonzero by
+        // construction — the try_from idiom already used in this file.
+        Value::BigInt(b) => i64::try_from(b).ok() != Some(0),
+        Value::Str(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => true,
+    }
+}
+
+/// validateCheckExistsFilters — the availability-probe contract: a nonempty
+/// filters array of {field, op, value} rows; the uid column admitted only as
+/// the self-exclusion of an update surface (operator !=, at most one); every
+/// member filter exact-match only; the member field set must equal one
+/// unique group of the served meta exactly. Byte-exact denial messages.
+pub fn validate_check_exists_filters(
+    meta: &Value,
+    filters: Option<&Value>,
+) -> Result<Value, RouterError> {
+    let rows = match filters {
+        Some(Value::Array(rows)) if !rows.is_empty() => rows,
+        _ => {
+            return Err(RouterError::Validation(ValidationError {
+                message: "check-exists requires filters[i][field]/[op]/[value] — the equality set must match a unique group".to_string(),
+                internal_code: "VALIDATION_ERROR".to_string(),
+                extra: None,
+            }));
+        }
+    };
+    let uid = meta
+        .as_object()
+        .and_then(|m| m.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("uuid")
+        .to_string();
+    let validation = |message: String| {
+        RouterError::Validation(ValidationError {
+            message,
+            internal_code: "VALIDATION_ERROR".to_string(),
+            extra: None,
+        })
+    };
+    let mut members: Vec<String> = Vec::new();
+    let mut out_rows: Vec<Value> = Vec::new();
+    let mut uid_exclusions = 0;
+    for raw in rows {
+        let obj = raw.as_object();
+        let field = obj.and_then(|o| o.get("field")).and_then(Value::as_str);
+        let field = match field {
+            Some(f) => f.to_string(),
+            None => {
+                return Err(validation(
+                    "check-exists filters must be { field, op, value } objects".to_string(),
+                ));
+            }
+        };
+        let op = match obj.and_then(|o| o.get("op")).and_then(Value::as_str) {
+            Some(o) if !o.is_empty() => o.to_string(),
+            _ => "=".to_string(),
+        };
+        let value = obj
+            .and_then(|o| o.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if field == uid {
+            if op != "!=" {
+                return Err(validation(format!(
+                    "check-exists: the uid filter \"{uid}\" is the self-exclusion of an update surface — operator must be \"!=\", never \"{op}\""
+                )));
+            }
+            uid_exclusions += 1;
+            if uid_exclusions > 1 {
+                return Err(validation(
+                    "check-exists: at most one uid self-exclusion filter is allowed".to_string(),
+                ));
+            }
+            let mut row = OrderedObject::new();
+            row.insert("field", Value::string(field));
+            row.insert("op", Value::string(op));
+            row.insert("value", value);
+            out_rows.push(Value::Object(row));
+            continue;
+        }
+        if op != "=" {
+            return Err(validation(format!(
+                "check-exists: member filter \"{field}\" uses \"{op}\" — an availability probe is exact-match only (\"=\")"
+            )));
+        }
+        members.push(field.clone());
+        let mut row = OrderedObject::new();
+        row.insert("field", Value::string(field));
+        row.insert("op", Value::string(op));
+        row.insert("value", value);
+        out_rows.push(Value::Object(row));
+    }
+    let field_set: std::collections::BTreeSet<String> = members.iter().cloned().collect();
+    if field_set.len() != members.len() {
+        return Err(validation(
+            "check-exists: duplicate member filters — each group column appears exactly once"
+                .to_string(),
+        ));
+    }
+    let groups = derive_check_exists_groups(meta);
+    for participants in &groups {
+        if *participants == field_set {
+            return Ok(Value::Array(out_rows));
+        }
+    }
+    let known: Vec<String> = groups
+        .iter()
+        .map(|g| format!("{{{}}}", g.iter().cloned().collect::<Vec<_>>().join(", ")))
+        .collect();
+    let suffix = if known.is_empty() {
+        " — this entity serves no uniques groups".to_string()
+    } else {
+        format!(" — one of {} is required", known.join(", "))
+    };
+    let sorted: Vec<String> = field_set.iter().cloned().collect();
+    Err(validation(format!(
+        "check-exists: the equality field set {{{}}} matches no unique group{suffix}",
+        sorted.join(", ")
+    )))
 }
 
 // ─── the factory ────────────────────────────────────────────────────────────
@@ -1090,11 +1234,13 @@ pub fn make_entity_router(
                     .map(|p| p as i64)
                     .filter(|p| *p >= 1)
                     .unwrap_or(1);
-                let limit = num("limit")
-                    .map(|l| l as i64)
-                    .filter(|l| *l >= 1)
-                    .unwrap_or(50)
-                    .min(50);
+                // reference: min(50, max(1, int(raw) if raw else 50)) — falsy
+                // zero/absent is the 50 default, but a negative value is
+                // truthy and clamps to 1, never to the default.
+                let limit = match num("limit") {
+                    Some(raw) if raw != 0.0 => (raw as i64).clamp(1, 50),
+                    _ => 50,
+                };
                 match &svc.audit {
                     Some(op) => op((uuid, page, limit)).await,
                     None => Err(missing_op(&entity, "audit")),
@@ -1107,6 +1253,114 @@ pub fn make_entity_router(
     {
         let svc = service.clone();
         let entity = entity_name.clone();
+        // audit-actors — capability-derived registration (the service exposes it
+        // only when audit columns exist), gated on the list permission raw —
+        // never the op_permissions derivation. MUST precede /:uuid.
+        let list_perms_raw = match cfg.declared_perms("list") {
+            Some(Some(perms)) if !perms.is_empty() => Some(perms.clone()),
+            _ => None,
+        };
+        if let Some(perms) = list_perms_raw.clone()
+            && service.audit_actors.is_some()
+        {
+            registered.push("audit_actors".to_string());
+            let svc = service.clone();
+            let handler = move |ctx: RpcContext| {
+                let svc = svc.clone();
+                Box::pin(async move {
+                    let parsed = parse_bracket_query(&ctx.query_pairs);
+                    let num = |key: &str| -> Option<f64> {
+                        parsed
+                            .as_object()
+                            .and_then(|o| o.get(key))
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.parse::<f64>().ok())
+                    };
+                    let mut q = OrderedObject::new();
+                    let page = num("page").map(|p| (p as i64).max(1)).unwrap_or(1);
+                    q.insert("page", Value::Number(page as f64));
+                    // reference: `if size_raw` — truthy nonzero only, then int().
+                    if let Some(size) = num("page_size")
+                        && size != 0.0
+                    {
+                        q.insert("page_size", Value::Number((size as i64) as f64));
+                    }
+                    if let Some(search) = parsed
+                        .as_object()
+                        .and_then(|o| o.get("search"))
+                        .and_then(Value::as_str)
+                    {
+                        q.insert("search", Value::string(search));
+                    }
+                    match &svc.audit_actors {
+                        Some(op) => {
+                            let result = op(Value::Object(q)).await?;
+                            if result.is_null() {
+                                let mut def = OrderedObject::new();
+                                def.insert("items", Value::Array(vec![]));
+                                def.insert("page", Value::Number(1.0));
+                                def.insert("page_size", Value::Number(100.0));
+                                def.insert("total", Value::Number(0.0));
+                                Ok(Value::Object(def))
+                            } else {
+                                Ok(result)
+                            }
+                        }
+                        None => Err(RouterError::Validation(ValidationError {
+                            message: "Request validation failed".to_string(),
+                            internal_code: "VALIDATION_ERROR".to_string(),
+                            extra: None,
+                        })),
+                    }
+                }) as BoxFuture<'static, OpResult>
+            };
+            let route = RpcRoute::new("GET", &format!("{base}/audit-actors"), handler_fn(handler))
+                .and_then(|r| r.auth("user"))
+                .map_err(|e| construction_error(e.message))?
+                .permissions(perms);
+            routes.push(route);
+        }
+
+        // check-exists — derived unique-probe: registers iff the service
+        // implements it AND served meta carries at least one uniques group.
+        // Gated on list, literal before /:uuid.
+        if let Some(perms) = list_perms_raw.clone()
+            && cfg.meta.as_object().is_some()
+            && service.check_exists.is_some()
+            && !derive_check_exists_groups(&cfg.meta).is_empty()
+        {
+            registered.push("check_exists".to_string());
+            let svc = service.clone();
+            let meta_for_validation = cfg.meta.clone();
+            let handler = move |ctx: RpcContext| {
+                let svc = svc.clone();
+                let meta = meta_for_validation.clone();
+                Box::pin(async move {
+                    let parsed = parse_bracket_query(&ctx.query_pairs);
+                    let filters_raw = parsed.as_object().and_then(|o| o.get("filters"));
+                    let filters = validate_check_exists_filters(&meta, filters_raw)?;
+                    match &svc.check_exists {
+                        Some(op) => {
+                            let exists = op(filters).await?;
+                            let mut out = OrderedObject::new();
+                            out.insert("available", Value::Bool(!truthy(&exists)));
+                            Ok(Value::Object(out))
+                        }
+                        None => Err(RouterError::Validation(ValidationError {
+                            message: "Request validation failed".to_string(),
+                            internal_code: "VALIDATION_ERROR".to_string(),
+                            extra: None,
+                        })),
+                    }
+                }) as BoxFuture<'static, OpResult>
+            };
+            let route = RpcRoute::new("GET", &format!("{base}/check-exists"), handler_fn(handler))
+                .and_then(|r| r.auth("user"))
+                .map_err(|e| construction_error(e.message))?
+                .permissions(perms);
+            routes.push(route);
+        }
+
         push!("get", "GET", &format!("{base}/:uuid"), move |ctx| {
             let svc = svc.clone();
             let entity = entity.clone();
@@ -1299,7 +1553,7 @@ pub fn make_entity_router(
                     }
                 }) as BoxFuture<'static, OpResult>
             },
-            Arc::new(|raw: Value| default_duplicate_body(&raw).map(|_| raw))
+            Arc::new(|raw: Value| default_duplicate_body(&raw))
                 as crate::rpc_router::BodyValidatorFn
         );
     }
@@ -1321,8 +1575,7 @@ pub fn make_entity_router(
                     }
                 }) as BoxFuture<'static, OpResult>
             },
-            Arc::new(|raw: Value| parse_bulk_items(&raw).map(|_| raw))
-                as crate::rpc_router::BodyValidatorFn
+            Arc::new(|raw: Value| parse_bulk_items(&raw)) as crate::rpc_router::BodyValidatorFn
         );
     }
     {
@@ -1343,8 +1596,7 @@ pub fn make_entity_router(
                     }
                 }) as BoxFuture<'static, OpResult>
             },
-            Arc::new(|raw: Value| parse_bulk_items(&raw).map(|_| raw))
-                as crate::rpc_router::BodyValidatorFn
+            Arc::new(|raw: Value| parse_bulk_items(&raw)) as crate::rpc_router::BodyValidatorFn
         );
     }
     {
@@ -1429,7 +1681,7 @@ pub fn make_entity_router(
                     }
                 }) as BoxFuture<'static, OpResult>
             },
-            Arc::new(move |raw: Value| parse_bulk_update(&raw, allowlist.as_ref()).map(|_| raw))
+            Arc::new(move |raw: Value| parse_bulk_update(&raw, allowlist.as_ref()))
                 as crate::rpc_router::BodyValidatorFn
         );
     }
