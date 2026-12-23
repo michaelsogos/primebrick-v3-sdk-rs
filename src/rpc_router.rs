@@ -471,8 +471,26 @@ struct CompiledRoute {
 /// Build a route handler from governed route declarations. Fails fast at
 /// construction time on invalid declarations — an endpoint without
 /// permissions that isn't explicitly auth:"public" never exists.
+/// Router dependency injection — the faithful port of the reference deps
+/// mapping. `api_key_port` is a double option: the OUTER marks the presence
+/// of the key in the deps mapping (its absence on an api_key route is a
+/// construction failure), the INNER is the runtime resolution — a present
+/// key whose resolution yields nothing produces the runtime 500
+/// AUTH_NOT_INITIALIZED, never a construction error.
+#[derive(Clone, Default)]
+pub struct RouterDeps {
+    pub api_key_port: Option<Option<crate::api_key::ApiKeyPort>>,
+}
+
 pub fn make_rpc_router(
     routes: Vec<RpcRoute>,
+) -> Result<crate::http_server::RouteHandler, ConstructionError> {
+    make_rpc_router_with_deps(routes, None)
+}
+
+pub fn make_rpc_router_with_deps(
+    routes: Vec<RpcRoute>,
+    deps: Option<RouterDeps>,
 ) -> Result<crate::http_server::RouteHandler, ConstructionError> {
     let mut compiled = Vec::new();
     for route in routes {
@@ -494,6 +512,17 @@ pub fn make_rpc_router(
                 route.method, route.path, route.auth
             )));
         }
+        if route.auth == "api_key"
+            && deps
+                .as_ref()
+                .and_then(|d| d.api_key_port.as_ref())
+                .is_none()
+        {
+            return Err(construction_error(format!(
+                "makeRpcRouter: route {} {} uses auth \"api_key\" but no apiKeyPort was provided in router deps.",
+                route.method, route.path
+            )));
+        }
         validate_traffic_declaration(&route)?;
         let (regex, param_names) = compile_path(&route.path)?;
         compiled.push(CompiledRoute {
@@ -503,12 +532,14 @@ pub fn make_rpc_router(
         });
     }
     let compiled = Arc::new(compiled);
+    let deps = Arc::new(deps);
 
     Ok(Arc::new(move |req: HttpRequest, res: HttpResponse| {
         let compiled = compiled.clone();
+        let deps = deps.clone();
         Box::pin(async move {
             let mut res = res;
-            let handled = dispatch(&compiled, &req, &mut res).await?;
+            let handled = dispatch(&compiled, &deps, &req, &mut res).await?;
             Ok((res, handled))
         })
             as BoxFuture<'static, Result<(HttpResponse, bool), crate::http_server::PipelineError>>
@@ -556,6 +587,7 @@ fn headers_to_value(headers: &std::collections::HashMap<String, String>) -> Valu
 
 async fn dispatch(
     compiled: &[CompiledRoute],
+    deps: &Option<RouterDeps>,
     req: &HttpRequest,
     res: &mut HttpResponse,
 ) -> Result<bool, crate::http_server::PipelineError> {
@@ -600,6 +632,36 @@ async fn dispatch(
                         message: e.message,
                     });
                 }
+            }
+        }
+        if route.auth == "api_key" {
+            let port = deps
+                .as_ref()
+                .and_then(|d| d.api_key_port.as_ref())
+                .and_then(|inner| inner.clone());
+            match port {
+                None => {
+                    send_router_rfc_error(
+                        res,
+                        500,
+                        "Auth Not Initialized",
+                        "Auth dependencies not initialized",
+                        Some("AUTH_NOT_INITIALIZED"),
+                        Some(&req.path.clone()),
+                        None,
+                        None,
+                    );
+                    return Ok(());
+                }
+                Some(p) => match crate::api_key::verify_api_key(&req.headers, &p).await {
+                    Ok(u) => user = Some(u),
+                    Err(e) => {
+                        return Err(RouterError::Auth {
+                            internal_code: e.internal_code,
+                            message: e.message,
+                        });
+                    }
+                },
             }
         }
         if let Some(permissions) = &route.permissions {
