@@ -546,6 +546,14 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn headers_to_value(headers: &std::collections::HashMap<String, String>) -> Value {
+    let mut obj = primebrick_core::OrderedObject::new();
+    for (k, v) in headers {
+        obj.insert(k.clone(), Value::string(v.clone()));
+    }
+    Value::Object(obj)
+}
+
 async fn dispatch(
     compiled: &[CompiledRoute],
     req: &HttpRequest,
@@ -578,7 +586,26 @@ async fn dispatch(
         // before the body parse — auth-public routes skip by construction.
         // Traffic enforcement and MFA live in the same chain order as the
         // reference; their measurement is the dedicated surfaces' scope.
-        let user: Option<Value> = None;
+        let mut user: Option<Value> = None;
+        if route.auth == "user" {
+            let config = crate::auth_gateway::get_auth_config().map_err(|msg| {
+                RouterError::Other(crate::http_server::PipelineError::generic(&msg))
+            })?;
+            let headers_value = headers_to_value(&req.headers);
+            match crate::auth_gateway::verify_auth_gateway_resolved(&headers_value, &config).await {
+                Ok(u) => user = Some(u),
+                Err(e) => {
+                    return Err(RouterError::Auth {
+                        internal_code: e.internal_code,
+                        message: e.message,
+                    });
+                }
+            }
+        }
+        if let Some(permissions) = &route.permissions {
+            let user_value = user.clone().unwrap_or(Value::Null);
+            crate::rbac::enforce_rbac(&user_value, permissions, &route.rbac_mode)?;
+        }
 
         // body parse + validation
         let mut body = Value::Null;

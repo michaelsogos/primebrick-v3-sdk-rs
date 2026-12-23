@@ -11,6 +11,7 @@ pub mod http_signing;
 pub mod instance_identity;
 pub mod nats_events;
 pub mod nonce_cache;
+pub mod rbac;
 pub mod rpc_router;
 pub mod service_registrar;
 pub mod shared_config;
