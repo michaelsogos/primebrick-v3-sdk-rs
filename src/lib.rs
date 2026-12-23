@@ -12,6 +12,7 @@ pub mod http_signing;
 pub mod instance_identity;
 pub mod mfa_step_up;
 pub mod nats_events;
+pub mod nav_derivation;
 pub mod nonce_cache;
 pub mod rbac;
 pub mod rpc_router;
