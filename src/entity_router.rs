@@ -432,6 +432,40 @@ pub fn assemble_meta(cfg: &RouterConfig, registered: &[String]) -> Result<Value,
         .as_object()
         .ok_or_else(|| "router config meta is not an object".to_string())?;
     let mut out = meta_obj.clone();
+    // wire projection — the reference merge object carries the auto-derived
+    // column literal positions present-with-undefined; JSON.stringify strips
+    // undefined, so the served wire meta never carries them. The rs merge
+    // mirrors the object faithfully with explicit nulls (the meta-merge
+    // surface's describeValue projection serves exactly those); the serving
+    // assembly strips them here — null-valued entries in the five positions
+    // are absent on the wire, genuine values untouched.
+    if let Some(Value::Array(columns)) = out.get("columns") {
+        const WIRE_ABSENT_POSITIONS: [&str; 5] = [
+            "sticky",
+            "audited",
+            "searchable",
+            "sortable",
+            "options_source",
+        ];
+        let projected: Vec<Value> = columns
+            .iter()
+            .map(|col| {
+                if let Value::Object(obj) = col {
+                    let mut rebuilt = OrderedObject::new();
+                    for (k, v) in obj.iter() {
+                        if WIRE_ABSENT_POSITIONS.contains(&k) && matches!(v, Value::Null) {
+                            continue;
+                        }
+                        rebuilt.insert(k, v.clone());
+                    }
+                    Value::Object(rebuilt)
+                } else {
+                    col.clone()
+                }
+            })
+            .collect();
+        out.insert("columns", Value::Array(projected));
+    }
     // the reference spreads display_name: resolveDisplayTemplate(meta)
     // unconditionally — the key is ALWAYS served, null when neither
     // display_name nor display_field authored anything.
