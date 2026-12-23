@@ -480,6 +480,9 @@ struct CompiledRoute {
 #[derive(Clone, Default)]
 pub struct RouterDeps {
     pub api_key_port: Option<Option<crate::api_key::ApiKeyPort>>,
+    /// Consume port for MFA action authorizations — when absent the default
+    /// is honestly unavailable (transient 503), never a silent denial.
+    pub mfa_consume: Option<crate::mfa_step_up::MfaConsumeFn>,
 }
 
 pub fn make_rpc_router(
@@ -667,6 +670,73 @@ async fn dispatch(
         if let Some(permissions) = &route.permissions {
             let user_value = user.clone().unwrap_or(Value::Null);
             crate::rbac::enforce_rbac(&user_value, permissions, &route.rbac_mode)?;
+        }
+
+        if let Some(mfa_spec) = &route.mfa {
+            let action = mfa_spec
+                .as_object()
+                .and_then(|o| o.get("action"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let target_resource = mfa_spec
+                .as_object()
+                .and_then(|o| o.get("target_resource"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let consume = deps
+                .as_ref()
+                .and_then(|d| d.mfa_consume.clone())
+                .unwrap_or_else(|| {
+                    std::sync::Arc::new(|_t, _a, _r| {
+                        Box::pin(
+                            async move { Err("nats correlation lane not yet ported".to_string()) },
+                        )
+                            as futures_util::future::BoxFuture<'static, Result<Value, String>>
+                    })
+                });
+            match crate::mfa_step_up::assert_mfa_step_up(
+                &req.headers,
+                &action,
+                &target_resource,
+                user.as_ref(),
+                &consume,
+            )
+            .await
+            {
+                crate::mfa_step_up::MfaOutcome::Ok => {}
+                crate::mfa_step_up::MfaOutcome::Required(req_err) => {
+                    let mut extra = primebrick_core::OrderedObject::new();
+                    extra.insert("mfa_step_up_required", Value::Bool(true));
+                    extra.insert("action", Value::string(req_err.action));
+                    extra.insert("target_resource", Value::string(req_err.target_resource));
+                    send_router_rfc_error(
+                        res,
+                        403,
+                        "Forbidden",
+                        "MFA step-up verification required",
+                        Some(&req_err.internal_code),
+                        Some(&req.path.clone()),
+                        None,
+                        Some(Value::Object(extra)),
+                    );
+                    return Ok(());
+                }
+                crate::mfa_step_up::MfaOutcome::Unavailable(unav) => {
+                    send_router_rfc_error(
+                        res,
+                        503,
+                        "Service Unavailable",
+                        &unav.message,
+                        Some("MFA_CONSUME_UNAVAILABLE"),
+                        Some(&req.path.clone()),
+                        None,
+                        None,
+                    );
+                    return Ok(());
+                }
+            }
         }
 
         // body parse + validation
