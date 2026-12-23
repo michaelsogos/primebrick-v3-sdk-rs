@@ -248,6 +248,13 @@ pub struct RpcContext {
     pub method: String,
     pub path: String,
     pub headers: HashMap<String, String>,
+    /// Lazy SSE writer — present only on streaming:"sse" routes. The head
+    /// fires on the FIRST send/close, never at construction.
+    pub sse: Option<crate::sse_writer::SseWriter>,
+    /// Pre-head custom response headers — the faithful port of the
+    /// reference `res.headers[name] = value` write: anything pushed here
+    /// before the first send/close merges into the response head.
+    pub res_headers: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
 impl RpcContext {
@@ -769,6 +776,10 @@ async fn dispatch(
         let query_str = req.target.split('?').nth(1).unwrap_or("");
         let query = parse_query(query_str);
 
+        let is_sse = route.streaming.as_deref() == Some("sse");
+        let sse_state =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::sse_writer::SseState::default()));
+        let res_headers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let ctx = RpcContext {
             user,
             params,
@@ -777,8 +788,40 @@ async fn dispatch(
             method: req.method.clone(),
             path: req.path.clone(),
             headers: req.headers.clone(),
+            sse: if is_sse {
+                Some(crate::sse_writer::SseWriter::new(sse_state.clone()))
+            } else {
+                None
+            },
+            res_headers: res_headers.clone(),
         };
         let result = (route.handler)(ctx).await?;
+
+        if is_sse {
+            // Streaming finalize — the response head carries the exact SSE
+            // header set plus any pre-head custom headers; the buffered
+            // frames are the body; the JSON envelope never applies because
+            // the status is written here.
+            let state = sse_state.lock().expect("sse state lock");
+            let customs = res_headers.lock().expect("res headers lock");
+            let mut head: Vec<(String, String)> = crate::sse_writer::SSE_HEADERS
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            for (k, v) in customs.iter() {
+                head.push((k.clone(), v.clone()));
+            }
+            res.status = Some(200);
+            for (k, v) in head {
+                res.headers.push((k, v));
+            }
+            let buffer = state.buffer.clone();
+            drop(state);
+            drop(customs);
+            res.write(&buffer);
+            res.end(b"");
+            return Ok(());
+        }
 
         // success envelope — control shapes only when the handler hasn't
         // already written a status through the response shell.
