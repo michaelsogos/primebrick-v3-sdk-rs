@@ -294,6 +294,42 @@ impl RpcContext {
     }
 }
 
+/// entity_op CTA declaration — the route-carried chrome that
+/// makeServiceRoutes synthesizes into the served meta.table custom actions.
+/// Byte-port of the reference `EntityOpCta` (rpc-router.ts).
+#[derive(Clone, Default)]
+pub struct EntityOpCta {
+    /// `row` = per-record menu CTA; `bulk` = selection toolbar CTA.
+    /// Default: `*_all` ops are `bulk`, everything else `row`.
+    pub placement: Option<String>,
+    /// Row→body binding — default: entity meta `uid`.
+    pub row_key: Option<String>,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    pub variant: Option<String>,
+    /// i18n key for the CTA label — default `<entities_ns>.actions.<op>`.
+    pub translation_key: Option<String>,
+    pub confirm_key: Option<String>,
+    pub busy_key: Option<String>,
+    pub irreversible: bool,
+    pub disabled_when_deleted: Option<bool>,
+    /// Per-row visibility gate — { field, values } shape, carried as Value.
+    pub visible_on: Option<Value>,
+    pub requires_selection: Option<bool>,
+    pub require_step_up: Option<bool>,
+}
+
+/// entity_op declaration on an RPC route — binds the route to an entity's
+/// custom op family: the served meta actions entry, the synthesized CTA and
+/// the construction guards all derive from this one declaration.
+pub struct EntityOpDecl {
+    pub entity: String,
+    pub op: String,
+    pub cta: Option<EntityOpCta>,
+    pub crud_action: Option<String>,
+    pub result_sheet: Option<String>,
+}
+
 pub struct RpcRoute {
     pub method: String,
     pub path: String,
@@ -312,6 +348,11 @@ pub struct RpcRoute {
     pub mfa: Option<Value>,
     pub streaming: Option<String>,
     pub body_format: Option<String>,
+    /// Custom entity-op binding — consumed by makeServiceRoutes composition,
+    /// invisible to the router itself.
+    pub entity_op: Option<EntityOpDecl>,
+    /// OpenAPI documentation metadata — feeds rpcSpec at composition time.
+    pub openapi: Option<crate::openapi::RpcRouteOpenApi>,
 }
 
 impl RpcRoute {
@@ -330,9 +371,21 @@ impl RpcRoute {
             mfa: None,
             streaming: None,
             body_format: None,
+            entity_op: None,
+            openapi: None,
         };
         route.validate_vocabulary()?;
         Ok(route)
+    }
+
+    pub fn entity_op(mut self, decl: EntityOpDecl) -> Self {
+        self.entity_op = Some(decl);
+        self
+    }
+
+    pub fn openapi(mut self, openapi: crate::openapi::RpcRouteOpenApi) -> Self {
+        self.openapi = Some(openapi);
+        self
     }
 
     pub fn auth(mut self, auth: &str) -> Result<Self, ConstructionError> {
