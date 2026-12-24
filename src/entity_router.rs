@@ -189,6 +189,7 @@ pub struct RouterConfig {
 }
 
 /// A custom entity_op declaration — the shape the brick author writes.
+#[derive(Clone)]
 pub struct CustomOp {
     pub op: String,
     pub method: String,
@@ -201,6 +202,8 @@ pub struct CustomOp {
     pub variant: Option<String>,
     pub confirm_key: Option<String>,
     pub busy_key: Option<String>,
+    pub irreversible: bool,
+    pub result_sheet: Option<String>,
 }
 
 impl RouterConfig {
@@ -323,6 +326,26 @@ pub fn derive_actions(cfg: &RouterConfig, registered: &[String]) -> Result<Value
                     entry.insert(key, Value::string(v.clone()));
                 }
             }
+            if let Some(rs) = &replacer.result_sheet {
+                entry.insert("result_sheet", Value::string(rs.clone()));
+            }
+            if !replacer.permissions.is_empty() {
+                entry.insert(
+                    "permissions",
+                    Value::Array(
+                        replacer
+                            .permissions
+                            .iter()
+                            .filter(|p| !is_sentinel(p))
+                            .map(|p| Value::string(p.clone()))
+                            .collect(),
+                    ),
+                );
+            }
+            // The override's own permissions gate the op even when the
+            // standard entity route was disabled — the RPC is now the
+            // backing route.
+            entry.insert("enabled", Value::Bool(true));
         }
         // authored actions_overrides win over everything below
         if let Some(ov) = override_obj {
@@ -386,7 +409,10 @@ pub fn derive_actions(cfg: &RouterConfig, registered: &[String]) -> Result<Value
         out.push(Value::Object(entry));
     }
 
-    // non-replacing custom ops append after the standard family
+    // non-replacing custom ops append after the standard family — reference
+    // key order op/permissions/[sentinel]/enabled/endpoint then conditional
+    // chrome; sentinel permissions hoist to their own key, never stay in
+    // the permissions array.
     for custom in cfg.custom_ops.iter().filter(|c| c.crud_action.is_none()) {
         let mut entry = OrderedObject::new();
         entry.insert("op", Value::string(custom.op.clone()));
@@ -396,11 +422,21 @@ pub fn derive_actions(cfg: &RouterConfig, registered: &[String]) -> Result<Value
                 custom
                     .permissions
                     .iter()
+                    .filter(|p| !is_sentinel(p))
                     .map(|p| Value::string(p.clone()))
                     .collect(),
             ),
         );
-        entry.insert("enabled", Value::Bool(true));
+        if let Some(sentinel) = custom.permissions.iter().find(|p| is_sentinel(p)) {
+            entry.insert("sentinel", Value::string(sentinel.clone()));
+        }
+        let override_disabled = overrides
+            .and_then(|ov| ov.get(&custom.op))
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("enabled"))
+            .and_then(|v| v.as_bool())
+            == Some(false);
+        entry.insert("enabled", Value::Bool(!override_disabled));
         entry.insert(
             "endpoint",
             Value::object([
@@ -414,11 +450,19 @@ pub fn derive_actions(cfg: &RouterConfig, registered: &[String]) -> Result<Value
             ("color", &custom.color),
             ("variant", &custom.variant),
             ("confirm_key", &custom.confirm_key),
-            ("busy_key", &custom.busy_key),
         ] {
             if let Some(v) = val {
                 entry.insert(key, Value::string(v.clone()));
             }
+        }
+        if custom.irreversible {
+            entry.insert("irreversible", Value::Bool(true));
+        }
+        if let Some(v) = &custom.busy_key {
+            entry.insert("busy_key", Value::string(v.clone()));
+        }
+        if let Some(v) = &custom.result_sheet {
+            entry.insert("result_sheet", Value::string(v.clone()));
         }
         out.push(Value::Object(entry));
     }
@@ -1856,20 +1900,5 @@ pub fn make_entity_router(
 }
 
 fn clone_custom_ops(cfg: &RouterConfig) -> Vec<CustomOp> {
-    cfg.custom_ops
-        .iter()
-        .map(|c| CustomOp {
-            op: c.op.clone(),
-            method: c.method.clone(),
-            path: c.path.clone(),
-            permissions: c.permissions.clone(),
-            crud_action: c.crud_action.clone(),
-            label_key: c.label_key.clone(),
-            icon: c.icon.clone(),
-            color: c.color.clone(),
-            variant: c.variant.clone(),
-            confirm_key: c.confirm_key.clone(),
-            busy_key: c.busy_key.clone(),
-        })
-        .collect()
+    cfg.custom_ops.clone()
 }

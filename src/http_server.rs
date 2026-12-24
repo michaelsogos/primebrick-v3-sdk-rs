@@ -88,6 +88,7 @@ impl HealthCheck {
 
 // ── request/response abstractions ───────────────────────────────────────────
 
+#[derive(Clone)]
 pub struct HttpRequest {
     pub method: String,
     /// The full target including query string — the signature commits to it.
