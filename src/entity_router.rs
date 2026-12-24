@@ -182,6 +182,10 @@ pub struct RouterConfig {
     /// dict/relation facets — conditional spreads of the assembly.
     pub dict_facet: Option<Value>,
     pub relation_facet: Option<Value>,
+    /// export behaviour declaration — column allowlist, template overrides,
+    /// label/pattern resolution. Requires permissions.export + meta (the
+    /// construction error fires when either is missing).
+    pub export: Option<crate::entity_export::EntityExportDecl>,
 }
 
 /// A custom entity_op declaration — the shape the brick author writes.
@@ -1210,6 +1214,7 @@ pub fn make_entity_router(
             custom_ops: clone_custom_ops(cfg),
             dict_facet: service.dict_facet.clone(),
             relation_facet: service.relation_facet.clone(),
+            export: cfg.export.clone(),
         };
         let rs = registered_share.clone();
         let ac = std::sync::Arc::new(assembly_cfg);
@@ -1242,6 +1247,129 @@ pub fn make_entity_router(
                 match &svc.list {
                     Some(op) => op(q).await,
                     None => Err(missing_op(&entity, "list")),
+                }
+            }) as BoxFuture<'static, OpResult>
+        });
+    }
+
+    // export — the binary download surface. The handler validates file_type
+    // (400), filters secured columns per the fieldsecurity leaf (the piece
+    // 8.5 export guard), streams rows through the service, and composes the
+    // file through the entity_export pipeline — depositing raw bytes into the
+    // response channel, never the JSON envelope.
+    {
+        let svc = service.clone();
+        let entity = entity_name.clone();
+        let meta_for_export = cfg.meta.clone();
+        let export_decl = cfg.export.clone();
+        push!("export", "GET", &format!("{base}/export"), move |ctx| {
+            let svc = svc.clone();
+            let entity = entity.clone();
+            let meta_for_export = meta_for_export.clone();
+            let export_decl = export_decl.clone();
+            Box::pin(async move {
+                let parsed = parse_bracket_query(&ctx.query_pairs);
+                let file_type = parsed
+                    .as_object()
+                    .and_then(|o| o.get("file_type"))
+                    .and_then(Value::as_str);
+                if !matches!(file_type, Some("csv") | Some("xlsx") | Some("html")) {
+                    return Err(RouterError::Validation(ValidationError {
+                        message: "Query param 'file_type' must be csv|xlsx|html".to_string(),
+                        internal_code: "VALIDATION_ERROR".to_string(),
+                        extra: None,
+                    }));
+                }
+
+                // piece 8.5 export guard: secured columns the caller is not
+                // granted for are absent ENTIRELY — never a header, never a
+                // cell. The leaf is fieldsecurity.{entity}.{col}.export —
+                // DATA ACCESS in the export channel, orthogonal to .read.
+                let raw_perms: Vec<String> = ctx
+                    .user
+                    .as_ref()
+                    .and_then(|u| u.as_object())
+                    .and_then(|o| o.get("permissions"))
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .filter(|pp| pp != "*")
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let filtered_meta = match meta_for_export.as_object() {
+                    Some(meta_obj) => {
+                        let mut m = meta_obj.clone();
+                        if let Some(cols) = m.get("columns").and_then(Value::as_array) {
+                            let filtered: Vec<Value> = cols
+                                .iter()
+                                .filter(|c| {
+                                    let secured = c
+                                        .as_object()
+                                        .and_then(|o| o.get("secured"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    if !secured {
+                                        return true;
+                                    }
+                                    let key = c
+                                        .as_object()
+                                        .and_then(|o| o.get("key"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    crate::rbac::is_permission_granted(
+                                        &raw_perms,
+                                        &format!("fieldsecurity.{entity}.{key}.export"),
+                                    )
+                                })
+                                .cloned()
+                                .collect();
+                            m.insert("columns", Value::Array(filtered));
+                        }
+                        Value::Object(m)
+                    }
+                    None => meta_for_export.clone(),
+                };
+
+                // rows through the service stream — the same filter contract
+                // as list. The native mirror collapses the async iterable to
+                // the array result; the engine iterates in order.
+                let stream_value = match &svc.stream {
+                    Some(op) => op(parsed.clone()).await?,
+                    None => return Err(missing_op(&entity, "export-stream")),
+                };
+                let rows: Vec<Value> = stream_value
+                    .as_array()
+                    .map(<[Value]>::to_vec)
+                    .unwrap_or_default();
+
+                let decl = export_decl.clone().unwrap_or_default();
+                match crate::entity_export::run_entity_export(
+                    &entity,
+                    &filtered_meta,
+                    &decl,
+                    &ctx.query_pairs,
+                    &rows,
+                ) {
+                    Ok(outcome) => {
+                        let raw = crate::rpc_router::RawResponse {
+                            status: 200,
+                            headers: vec![
+                                ("content-type".to_string(), outcome.content_type.to_string()),
+                                (
+                                    "content-disposition".to_string(),
+                                    format!("attachment; filename=\"{}\"", outcome.filename),
+                                ),
+                            ],
+                            body: outcome.bytes,
+                        };
+                        *ctx.raw_response.lock().expect("raw response lock") = Some(raw);
+                        Ok(Value::Null)
+                    }
+                    Err(message) => Err(RouterError::Other(
+                        crate::http_server::PipelineError::generic(&message),
+                    )),
                 }
             }) as BoxFuture<'static, OpResult>
         });
@@ -1718,33 +1846,6 @@ pub fn make_entity_router(
             Arc::new(move |raw: Value| parse_bulk_update(&raw, allowlist.as_ref()))
                 as crate::rpc_router::BodyValidatorFn
         );
-    }
-
-    // export — registration only in this surface; the streaming engine is the
-    // export surface's own, never exercised by crud-core vectors.
-    {
-        let svc = service.clone();
-        let entity = entity_name.clone();
-        push!("export", "GET", &format!("{base}/export"), move |ctx| {
-            let svc = svc.clone();
-            let entity = entity.clone();
-            Box::pin(async move {
-                let parsed = parse_bracket_query(&ctx.query_pairs);
-                let file_type = parsed
-                    .as_object()
-                    .and_then(|o| o.get("file_type"))
-                    .and_then(Value::as_str);
-                if !matches!(file_type, Some("csv") | Some("xlsx") | Some("html")) {
-                    return Err(RouterError::Validation(ValidationError {
-                        message: "Query param 'file_type' must be csv|xlsx|html".to_string(),
-                        internal_code: "VALIDATION_ERROR".to_string(),
-                        extra: None,
-                    }));
-                }
-                let _ = svc;
-                Err(missing_op(&entity, "export-stream"))
-            }) as BoxFuture<'static, OpResult>
-        });
     }
 
     // finalize the meta registration snapshot before composing — every push

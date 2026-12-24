@@ -51,3 +51,22 @@ base64 = "=0.23.1"
 # reference compiles the configured patterns); already in the shared lock at
 # this exact version transitively — zero new weight.
 regex = "=1.13.2"
+
+# RS-W28 admissions (plan §8.3 register — ratificata utente 2026-12-23 scelta A
+# + jiff nel pacchetto originale pre-probe; probe matrix completa in
+# temp/xlsx-export-probe, evidenza ledgerata nel piano):
+# rust_xlsxwriter — la scrittura xlsx STREAMING del motore export:
+# constant_memory = memoria piatta al crescere delle righe (105MB@250k nella
+# probe contro 3.8GB della produzione ExcelJS attuale), 57k righe/s.
+rust_xlsxwriter = { version = "=0.105.0", features = ["constant_memory"] }
+# umya-spreadsheet — SOLO lettura: scan del template xlsx nel motore e
+# rilettura-proiezione dei byte prodotti nel testee di conformita. Mai in
+# scrittura (in-memory, 9.5x la memoria dello streaming a parita di output).
+umya-spreadsheet = "=4.0.0-beta.1"
+# jiff — conversione istante -> wall components in zona IANA (applyTimezone):
+# tzdb-bundle-always embeds the database IN the binary, mai i file di sistema —
+# determinismo cross-machine per costruzione (i casi tz-variant lo misurano).
+jiff = { version = "=1.0.3", features = ["tzdb-bundle-always"] }
+# ryu-js — ECMAScript Number::toString byte-exact nel canonical csv; stessa
+# pin gia ammessa in core-rs RS-W02, zero peso transitivo nuovo.
+ryu-js = "=1.0.4"

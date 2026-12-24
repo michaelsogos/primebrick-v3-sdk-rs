@@ -240,6 +240,17 @@ pub type RpcHandlerFn =
     Arc<dyn Fn(RpcContext) -> BoxFuture<'static, Result<Value, RouterError>> + Send + Sync>;
 pub type BodyValidatorFn = Arc<dyn Fn(Value) -> Result<Value, ValidatorThrow> + Send + Sync>;
 
+/// Raw binary response channel — the native mirror of the reference
+/// `ctx.res` direct write (entity-export download surface). The handler
+/// deposits status+headers+body here; the router finalizes after handler
+/// success exactly like the SSE path — the JSON envelope never applies.
+/// Design precedent: sse_writer.rs buffered finalize.
+pub struct RawResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 pub struct RpcContext {
     pub user: Option<Value>,
     pub params: Vec<(String, Option<String>)>,
@@ -260,6 +271,9 @@ pub struct RpcContext {
     /// reference `res.headers[name] = value` write: anything pushed here
     /// before the first send/close merges into the response head.
     pub res_headers: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// Binary download channel — see RawResponse. None on every non-download
+    /// route; the export composition deposits exactly once.
+    pub raw_response: std::sync::Arc<std::sync::Mutex<Option<RawResponse>>>,
 }
 
 impl RpcContext {
@@ -1061,6 +1075,7 @@ async fn dispatch(
         let sse_state =
             std::sync::Arc::new(std::sync::Mutex::new(crate::sse_writer::SseState::default()));
         let res_headers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let raw_response = std::sync::Arc::new(std::sync::Mutex::new(None));
         let ctx = RpcContext {
             user,
             params,
@@ -1076,8 +1091,22 @@ async fn dispatch(
                 None
             },
             res_headers: res_headers.clone(),
+            raw_response: raw_response.clone(),
         };
         let result = (route.handler)(ctx).await?;
+
+        {
+            let deposited = raw_response.lock().expect("raw response lock").take();
+            if let Some(raw) = deposited {
+                res.status = Some(raw.status);
+                for (k, v) in &raw.headers {
+                    res.headers.push((k.clone(), v.clone()));
+                }
+                res.write(&raw.body);
+                res.end(b"");
+                return Ok(());
+            }
+        }
 
         if is_sse {
             // Streaming finalize — the response head carries the exact SSE
