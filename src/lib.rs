@@ -13,6 +13,7 @@ pub mod export;
 pub mod http_server;
 pub mod http_signing;
 pub mod instance_identity;
+pub mod message_key_provider;
 pub mod mfa_step_up;
 pub mod nats_events;
 pub mod nav_derivation;
