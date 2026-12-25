@@ -21,6 +21,7 @@ pub mod nonce_cache;
 pub mod openapi;
 pub mod rbac;
 pub mod rpc_router;
+pub mod secret_vault;
 pub mod service_registrar;
 pub mod service_routes;
 pub mod shared_config;
