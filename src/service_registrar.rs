@@ -25,7 +25,7 @@ use primebrick_core::{
 };
 
 use crate::instance_identity::get_instance_id;
-use crate::nats_events::MessageKeyProvider;
+use crate::message_key_provider::MessageKeyWindow;
 
 pub const SERVICE_SUBJECT_REGISTER: &str = "service.register";
 pub const SERVICE_SUBJECT_HEARTBEAT: &str = "service.heartbeat";
@@ -36,8 +36,8 @@ pub const SERVICE_SUBJECT_GATEWAY_ONLINE: &str = "service.gateway_online";
 pub const REGISTER_REQUEST_TIMEOUT_MS: u64 = 3000;
 pub const REGISTER_RETRY_BACKOFF_SECONDS: u64 = 5;
 
-fn current_key(key_provider: &MessageKeyProvider) -> Result<([u8; 32], i64), String> {
-    key_provider.current_key().ok_or_else(|| {
+fn current_key(key_provider: &impl MessageKeyWindow) -> Result<([u8; 32], i64), String> {
+    key_provider.window_current_key().ok_or_else(|| {
         "MESSAGE_KEY_PROVIDER_UNAVAILABLE: no current generation — cannot seal outbound message"
             .to_string()
     })
@@ -47,7 +47,7 @@ fn current_key(key_provider: &MessageKeyProvider) -> Result<([u8; 32], i64), Str
 /// envelope, envelope itself ext-json encoded. Transport-header splitting is
 /// out of scope for the lifecycle surface — lifecycle carries no auth headers.
 pub fn encode_outbound_message(
-    key_provider: &MessageKeyProvider,
+    key_provider: &impl MessageKeyWindow,
     payload: &Value,
 ) -> Result<Vec<u8>, String> {
     let (key, generation) = current_key(key_provider)?;
@@ -58,7 +58,7 @@ pub fn encode_outbound_message(
 /// Plaintext or unauthenticated content is rejected by open_envelope/ext-json —
 /// there is no plaintext fallback.
 pub fn decode_inbound_message(
-    key_provider: &MessageKeyProvider,
+    key_provider: &impl MessageKeyWindow,
     payload: &[u8],
 ) -> Result<Value, String> {
     let text = std::str::from_utf8(payload).map_err(|e| e.to_string())?;
@@ -89,8 +89,12 @@ pub fn decode_inbound_message(
             .ok_or("envelope data missing")?
             .to_string(),
     };
-    let opened = open_envelope(&envelope, |g| key_provider.key_for_generation(g))
-        .map_err(|e| e.to_string())?;
+    let opened = open_envelope(&envelope, |g| {
+        key_provider
+            .window_key_for_generation(g)
+            .map(|k| k.to_vec())
+    })
+    .map_err(|e| e.to_string())?;
     Ok(opened.payload)
 }
 
@@ -102,7 +106,7 @@ pub fn decode_inbound_message(
 /// through the same envelope contract as every other fabric message.
 pub async fn call_nats(
     nc: &async_nats::Client,
-    key_provider: &MessageKeyProvider,
+    key_provider: &impl MessageKeyWindow,
     subject: &str,
     payload: &Value,
     timeout_ms: u64,
@@ -150,7 +154,7 @@ pub async fn call_nats(
 /// lifecycle presence frames. No persistence, no redelivery, no ack.
 pub async fn publish_ephemeral_lossy(
     nc: &async_nats::Client,
-    key_provider: &MessageKeyProvider,
+    key_provider: &impl MessageKeyWindow,
     subject: &str,
     payload: &Value,
 ) -> Result<(), String> {
@@ -195,9 +199,9 @@ enum AttemptOutcome {
 /// the ext-json object carrying the snake_case wire vocabulary — dynamic
 /// key semantics mirroring the reference dict exactly (nested shapes like
 /// licensing pass through byte-faithful).
-pub struct ServiceRegistrar {
+pub struct ServiceRegistrar<P: MessageKeyWindow + Send + Sync + 'static> {
     nc: async_nats::Client,
-    key_provider: Arc<MessageKeyProvider>,
+    key_provider: Arc<P>,
     health_check: Option<HealthCheckFn>,
     pkg_name: String,
     capabilities: Option<Value>,
@@ -206,10 +210,10 @@ pub struct ServiceRegistrar {
     reregister_in_progress: AtomicBool,
 }
 
-impl ServiceRegistrar {
+impl<P: MessageKeyWindow + Send + Sync + 'static> ServiceRegistrar<P> {
     pub fn new(
         nc: async_nats::Client,
-        key_provider: Arc<MessageKeyProvider>,
+        key_provider: Arc<P>,
         config: OrderedObject,
         health_check: Option<HealthCheckFn>,
         pkg_name: &str,
