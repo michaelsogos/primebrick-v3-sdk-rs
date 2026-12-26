@@ -9,6 +9,7 @@ pub mod config_loader;
 pub mod create_microservice;
 pub mod dal_error_mapper;
 pub mod entity_export;
+pub mod entity_field_validator;
 pub mod entity_router;
 pub mod env;
 pub mod export;
