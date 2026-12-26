@@ -7,6 +7,7 @@ pub mod api_key;
 pub mod auth_gateway;
 pub mod config_loader;
 pub mod create_microservice;
+pub mod dal_error_mapper;
 pub mod entity_export;
 pub mod entity_router;
 pub mod env;
