@@ -10,7 +10,6 @@
 //!   signing_key(service, gen) = HMAC(message_key(gen), "http-sign:"+service+":"+gen)
 //!   sealing_key(gen)          = HMAC(message_key(gen), "http-seal:"+gen)
 
-use std::collections::HashMap;
 use std::sync::RwLock;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -104,6 +103,14 @@ fn message_key_for_generation(generation: i64) -> Option<Vec<u8>> {
         .and_then(|s| s.key_for_generation(generation))
 }
 
+fn message_key_current() -> Option<(Vec<u8>, i64)> {
+    MESSAGE_KEY_SOURCE
+        .read()
+        .expect("message key source lock")
+        .as_ref()
+        .and_then(|s| s.current_key())
+}
+
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut mac =
         <HmacSha256 as KeyInit>::new_from_slice(key).expect("hmac accepts any key length");
@@ -183,7 +190,7 @@ pub fn build_canonical(
 pub fn open_sensitive_headers(
     blob: &str,
     generation: i64,
-) -> Result<HashMap<String, String>, AuthSignError> {
+) -> Result<Vec<(String, String)>, AuthSignError> {
     let Some(key) = derive_sealing_key(generation) else {
         return Err(auth_error(
             "AUTH_KEY_GENERATION_UNKNOWN",
@@ -239,11 +246,11 @@ pub fn open_sensitive_headers(
             "sealed headers failed GCM authentication — tampered or foreign",
         )
     })?;
-    let mut out = HashMap::new();
+    let mut out = Vec::new();
     if let Some(obj) = parsed.as_object() {
         for (k, v) in obj.iter() {
             if let Value::Str(s) = v {
-                out.insert(k.to_string(), s.clone());
+                out.push((k.to_string(), s.clone()));
             }
         }
     }
@@ -252,10 +259,7 @@ pub fn open_sensitive_headers(
 
 /// Seal sensitive headers into the transport blob — publisher side. None when
 /// key material is unavailable.
-pub fn seal_sensitive_headers(
-    headers: &HashMap<String, String>,
-    generation: i64,
-) -> Option<String> {
+pub fn seal_sensitive_headers(headers: &[(String, String)], generation: i64) -> Option<String> {
     let key = derive_sealing_key(generation)?;
     let mut obj = primebrick_core::OrderedObject::new();
     for (k, v) in headers {
@@ -282,13 +286,99 @@ pub fn seal_sensitive_headers(
     ))
 }
 
+// ── publisher side ─────────────────────────────────────────────────────────
+
+/// Sign an outbound internal request — the proof-of-possession header set.
+/// Fail-closed by contract: no key material means NO unsigned request ever
+/// leaves the service (boot ordering broken is a boot bug, never a runtime
+/// degradation).
+pub fn sign_internal_request(
+    service: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    sensitive_headers: Option<&[(String, String)]>,
+    nonce: Option<&str>,
+    timestamp_ms: Option<f64>,
+) -> Result<Vec<(String, String)>, AuthSignError> {
+    let Some((_material, generation)) = message_key_current() else {
+        return Err(auth_error(
+            "AUTH_SIGNING_KEY_UNAVAILABLE",
+            "refusing to emit an unsigned internal request — vault key material not provisioned (boot ordering broken)",
+        ));
+    };
+    let Some(signing_key) = derive_signing_key(service, generation) else {
+        return Err(auth_error(
+            "AUTH_SIGNING_KEY_UNAVAILABLE",
+            &format!("no signing key derivable for service {service}"),
+        ));
+    };
+    let timestamp = match timestamp_ms {
+        Some(t) => format!("{t:.0}"),
+        None => format!(
+            "{:.0}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0)
+        ),
+    };
+    let nonce = match nonce {
+        Some(n) => n.to_string(),
+        None => random_uuid(),
+    };
+    let mut sealed = String::new();
+    if let Some(sensitive) = sensitive_headers
+        && !sensitive.is_empty()
+    {
+        let Some(blob) = seal_sensitive_headers(sensitive, generation) else {
+            return Err(auth_error(
+                "AUTH_SIGNING_KEY_UNAVAILABLE",
+                "no sealing key available for sensitive headers",
+            ));
+        };
+        sealed = blob;
+    }
+    let canonical = build_canonical(method, path, &timestamp, &nonce, body, &sealed);
+    let signature = hmac_hex(&signing_key, &canonical);
+    let mut headers = vec![
+        (SIGNING_HEADER_SERVICE.to_string(), service.to_string()),
+        (SIGNING_HEADER_KEYGEN.to_string(), generation.to_string()),
+        (SIGNING_HEADER_TIMESTAMP.to_string(), timestamp),
+        (SIGNING_HEADER_NONCE.to_string(), nonce),
+        (SIGNING_HEADER_SIGNATURE.to_string(), signature),
+    ];
+    if !sealed.is_empty() {
+        headers.push((SIGNING_HEADER_SEALED.to_string(), sealed));
+    }
+    Ok(headers)
+}
+
+fn random_uuid() -> String {
+    let bytes = primebrick_core::os_random::random_bytes(16);
+    let mut b = <[u8; 16]>::try_from(bytes.as_slice()).unwrap_or([0u8; 16]);
+    // uuid v4 shape — version nibble 4, variant bits 10xx
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
 // ── verifier side ───────────────────────────────────────────────────────────
 
 const WRITE_METHODS: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
 
 pub struct VerifiedProvenance {
     pub service: String,
-    pub sensitive_headers: HashMap<String, String>,
+    /// Insertion-ordered — the sealed payload order is the contract surface.
+    pub sensitive_headers: Vec<(String, String)>,
 }
 
 /// Verify the provenance proof on an inbound internal request. Ordering is
@@ -358,7 +448,7 @@ pub fn verify_internal_request(
         ));
     }
     let sensitive_headers = if sealed.is_empty() {
-        HashMap::new()
+        Vec::new()
     } else {
         open_sensitive_headers(&sealed, generation)?
     };
