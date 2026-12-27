@@ -83,6 +83,10 @@ pub struct BootRouteSurface {
     /// entityDecls off the handler object) — feed entity/event auto-declare.
     pub entity_names: Vec<String>,
     pub factory_branded: bool,
+    /// wire-shaped entity decl projections for nav derivation — pure data
+    /// (entity_name, service.table_name, meta.navigation) projected from the
+    /// SAME declarations that serve the routes; never a second inventory.
+    pub nav_decls: Vec<Value>,
 }
 
 /// Byte-exact construction rejection of the reference composeRouteHandlers.
@@ -138,6 +142,10 @@ where
     pub health_ping: BoxedBoolFn,
     pub route_surface: BootRouteSurface,
     pub endpoints: Vec<(String, String)>,
+    /// the authored module nav declaration (route_prefixes/access/cosmetic
+    /// leaves) — Null when the module exposes no launcher surface. Entity
+    /// leaves are DERIVED onto it at registration, never hand-written.
+    pub nav: Value,
     pub internal_provenance: String,
     pub migration_engine: Option<E>,
     pub on_ready: Option<BoxedUnitFn>,
@@ -502,6 +510,31 @@ where
         "events",
         Value::object([("emits".to_string(), Value::Array(emits))]),
     );
+
+    // nav derivation (mirror of create-microservice.ts: deriveEntityNav onto
+    // the authored declaration, persisted verbatim in endpoints.nav). The
+    // module-code algebra mirrors effectiveModuleCode: a shared-system module
+    // (part_of != own code) is `<part_of>/<service_code>` — two-segment.
+    if !options.nav.is_null() {
+        let module_code = if options.part_of.is_empty() || options.part_of == service_name {
+            service_name.clone()
+        } else {
+            format!("{}/{service_name}", options.part_of)
+        };
+        let opts = Value::object([("module_code".to_string(), Value::string(module_code))]);
+        match crate::nav_derivation::derive_entity_nav(
+            &options.route_surface.nav_decls,
+            &options.nav,
+            &opts,
+        ) {
+            Ok(derived) => {
+                endpoints.insert("nav", derived);
+            }
+            Err(e) => {
+                return Err(format!("nav derivation failed: {e}"));
+            }
+        }
+    }
 
     let mut registrar_config = OrderedObject::new();
     registrar_config.insert("service_code", Value::string(service_name.clone()));
