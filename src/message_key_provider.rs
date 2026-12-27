@@ -174,6 +174,21 @@ impl MessageKeyProvider {
     }
 }
 
+/// HTTP-signing key-source adaptation (RS-W44 — the missing wiring the wave
+/// measured: the trait existed, nothing implemented it, so every properly
+/// signed internal request would have failed key derivation on the rust
+/// brick and no rust process could emit one). Same vault-backed material,
+/// same fabric-wide generation window — array-to-vec adaptation only.
+/// Inherent methods take resolution priority inside, so no recursion exists.
+impl crate::http_signing::MessageKeySource for MessageKeyProvider {
+    fn key_for_generation(&self, generation: i64) -> Option<Vec<u8>> {
+        MessageKeyProvider::key_for_generation(self, generation).map(|k| k.to_vec())
+    }
+    fn current_key(&self) -> Option<(Vec<u8>, i64)> {
+        MessageKeyProvider::current_key(self).map(|(k, g)| (k.to_vec(), g))
+    }
+}
+
 /// Read-side window view — the minimal surface the wire codec (seal/open)
 /// consumes. Both provider implementations satisfy it: the faithful
 /// reader-fed provider of this module (boot-wired, reference shape) and the

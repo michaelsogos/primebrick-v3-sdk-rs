@@ -210,6 +210,10 @@ where
         std::time::Duration::from_millis(500),
     );
     provider.refresh().await;
+    // HTTP-signing key source (RS-W44): the reference wires the same vault
+    // window into the wire-signing plane at boot — inbound verification and
+    // outbound signing both draw from it. Measured missing before this wave.
+    crate::http_signing::set_message_key_source(provider.clone());
 
     // 3. module configuration — the config table read rides the scripted port.
     let mut loader = ConfigLoader::new(options.config_repo);
@@ -218,7 +222,20 @@ where
         .await
         .map_err(|e| format!("config load: {e}"))?;
     let nats_url = loader.require("nats_url")?;
-    let base_url = loader.require("service_base_url")?;
+    // Advertise truth composition (arch-dynamic-port-fabric — byte-exact port
+    // of the reference create-microservice.ts): the registered base_url is
+    // DEPLOYMENT truth, not service truth — two instances of the same service
+    // share the config row yet MUST advertise distinct reachable addresses.
+    //   (1) PRIMEBRICK_ADVERTISE_URL — orchestrator-injected deployment truth.
+    //       Boot-construction env, same sanctioned class as DATABASE_URL: the
+    //       container cannot learn its fabric-reachable name from inside, so
+    //       whoever created the container declares it.
+    //   (2) the shared config row `service_base_url` (legacy static shape —
+    //       being migrated away per the dynamic-port doctrine).
+    let base_url = match std::env::var("PRIMEBRICK_ADVERTISE_URL") {
+        Ok(v) => v,
+        Err(_) => loader.require("service_base_url")?,
+    };
     let be_base_url = loader.require("be_base_url")?;
     let http_port: u16 = loader
         .require("http_port")?
