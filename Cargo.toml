@@ -30,6 +30,10 @@ futures-util = { version = "=0.3.34", default-features = false, features = ["std
 # tokio — SAME pin already ratified in dal-rs since RS-W07 (same version,
 # same features): spawn/time for the heartbeat task machinery. Zero new weight.
 tokio = { version = "=1.54.2", features = ["rt", "time", "net", "sync"] }
+# tokio-postgres — SAME pin ratified in dal-rs since RS-W04: the cache plane
+# (RS-W42) is the first sdk-rs consumer naming the connection type directly
+# (executor write methods take &Client concretely). Zero new transitive weight.
+tokio-postgres = "=0.7.19"
 
 # RS-W16 admission (plan §8.3 register — candidate probe-verified, approval
 # contextual to this slice): axum the HTTP shell CHIUSA — brick authors never
@@ -70,3 +74,14 @@ jiff = { version = "=1.0.3", features = ["tzdb-bundle-always"] }
 # ryu-js — ECMAScript Number::toString byte-exact nel canonical csv; stessa
 # pin gia ammessa in core-rs RS-W02, zero peso transitivo nuovo.
 ryu-js = "=1.0.4"
+
+# RS-W42 admission (plan §8.3 register — RATIFICATA UTENTE 2026-12-27 con
+# correttivo verbatim NESSUN LIMITE): redis il client cache. Features:
+# tokio-comp async sulla runtime in albero; tokio-rustls-comp +
+# tls-rustls-webpki-roots = TLS rustls puro-rust con radici CA imbarcate
+# (rediss:// first-class come il riferimento — mai openssl di sistema);
+# cluster-async per le forme managed cluster. AUTH password e' protocollo
+# base, nessuna feature. default-features OFF per igiene: acl/streams/
+# geospatial/script non entrano finche' nessuna superficie li consuma —
+# il divieto riguarda le dipendenze INUTILIZZATE, mai le capability.
+redis = { version = "=1.8.5", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots", "cluster-async"] }

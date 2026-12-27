@@ -24,6 +24,13 @@ allow = [
   "Unicode-3.0",
   "Unicode-DFS-2016",
   "MPL-2.0",
+  # RS-W42 redis admission closure (ledgered in the lane plan): both are
+  # permissive-only, squarely inside the standing policy. BSL-1.0 (Boost,
+  # OSI-approved permissive) — xxhash-rust, unconditional in the redis dep
+  # tree. CDLA-Permissive-2.0 (Linux Foundation permissive DATA license) —
+  # webpki-roots, the embedded Mozilla CA bundle backing rustls TLS.
+  "BSL-1.0",
+  "CDLA-Permissive-2.0",
 ]
 
 [advisories]
