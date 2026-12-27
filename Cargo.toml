@@ -29,7 +29,7 @@ async-nats = { version = "=0.53.0", default-features = false, features = ["jetst
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 # tokio — SAME pin already ratified in dal-rs since RS-W07 (same version,
 # same features): spawn/time for the heartbeat task machinery. Zero new weight.
-tokio = { version = "=1.54.2", features = ["rt", "time", "net", "sync"] }
+tokio = { version = "=1.54.2", features = ["rt", "time", "net", "sync", "signal"] }
 # tokio-postgres — SAME pin ratified in dal-rs since RS-W04: the cache plane
 # (RS-W42) is the first sdk-rs consumer naming the connection type directly
 # (executor write methods take &Client concretely). Zero new transitive weight.
