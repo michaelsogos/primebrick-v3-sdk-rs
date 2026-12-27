@@ -500,7 +500,20 @@ pub async fn create_http_server(
         },
     );
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    // One bind-host policy for the whole stack — byte port of the reference
+    // resolveHttpBindHost (http-server.ts:74-94): `0.0.0.0` under
+    // NODE_ENV=production (containers/LB need a reachable IPv4 socket —
+    // docker port-forwards arrive at eth0, never at the container loopback),
+    // `127.0.0.1` otherwise (dev services never leave the loopback).
+    // RS-W43 pilot catch: the golden fixture shares the prober's network
+    // namespace, so the hardcoded loopback was invisible to conformance —
+    // exactly the gap class the real-stack pilot exists for.
+    let host = if std::env::var("NODE_ENV").ok().as_deref() == Some("production") {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
+    let listener = tokio::net::TcpListener::bind((host, port))
         .await
         .map_err(|e| format!("bind failed: {e}"))?;
     let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();

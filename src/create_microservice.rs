@@ -569,6 +569,10 @@ where
         (complete_on_ready)().await;
     }
 
+    // signal wiring — the reference factory invokes install() itself
+    // (sdk-py create_microservice.py:407): the brick never wires signals.
+    shutdown.install();
+
     Ok(MicroserviceContext {
         shutdown,
         key_provider: provider,

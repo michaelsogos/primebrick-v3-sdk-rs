@@ -6,7 +6,7 @@
 //! directly exactly like the reference measurement.
 
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub type CleanupFn =
     Box<dyn FnOnce() -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
@@ -27,6 +27,42 @@ impl GracefulShutdown {
     pub fn add_cleanup(&self, cleanup: CleanupFn) {
         if let Ok(mut guard) = self.cleanups.lock() {
             guard.push(cleanup);
+        }
+    }
+
+    /// Wire the OS signals — the reference `install()` verbatim in shape
+    /// (SIGTERM→143, SIGINT→130; thin OS glue, the contract lives in
+    /// shutdown() itself). RS-W43 pilot catch: the python/TS factories invoke
+    /// install() inside create_microservice; the rust port carried the unit
+    /// but not the wiring, so a container SIGTERM fell through to SIGKILL
+    /// (docker stop exit 137) — exactly the gap class the real-stack pilot
+    /// exists to surface.
+    pub fn install(self: &Arc<Self>) {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            if let Ok(mut term) = signal(SignalKind::terminate()) {
+                let me = Arc::clone(self);
+                tokio::spawn(async move {
+                    term.recv().await;
+                    me.shutdown(143).await;
+                });
+            }
+            if let Ok(mut int) = signal(SignalKind::interrupt()) {
+                let me = Arc::clone(self);
+                tokio::spawn(async move {
+                    int.recv().await;
+                    me.shutdown(130).await;
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let me = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                me.shutdown(130).await;
+            });
         }
     }
 
