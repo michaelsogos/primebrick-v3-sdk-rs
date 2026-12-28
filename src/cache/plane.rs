@@ -174,8 +174,9 @@ impl<P: CachePort> CachePlane<P> {
         meta: &WriteEntityMeta,
         payload: &OrderedObject,
         actor: &str,
+        fle_custody: Option<&dyn primebrick_dal_pg::field_write_path::FieldKeyCustody>,
     ) -> Result<OrderedObject, DalError> {
-        execute_add(conn, meta, payload, actor).await
+        execute_add(conn, meta, payload, actor, fle_custody).await
     }
 
     /// update mirror — DB first; prefix invalidation after success;
@@ -186,8 +187,9 @@ impl<P: CachePort> CachePlane<P> {
         meta: &WriteEntityMeta,
         payload: &OrderedObject,
         actor: &str,
+        fle_custody: Option<&dyn primebrick_dal_pg::field_write_path::FieldKeyCustody>,
     ) -> Result<OrderedObject, DalError> {
-        match execute_update(conn, meta, payload, actor).await {
+        match execute_update(conn, meta, payload, actor, fle_custody).await {
             Ok(result) => {
                 if let Some(facts) = self.facts.get(&meta.table) {
                     self.invalidate(meta, facts).await;
