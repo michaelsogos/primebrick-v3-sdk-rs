@@ -1470,6 +1470,7 @@ dependencies = [
  "hmac",
  "num-bigint",
  "primebrick-decimal",
+ "regex",
  "ryu-js",
  "sha2",
  "time",

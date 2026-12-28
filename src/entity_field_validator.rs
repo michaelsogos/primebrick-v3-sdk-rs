@@ -11,6 +11,15 @@
 //! `assert_derived_entity_fields` is the entity CONTRACT: it can never be
 //! bypassed by declaring an explicit schema, and runs on the RAW wire
 //! entity (the predicate reads wire values, never coerced ones).
+//!
+//! TZ-PROBE SEAM (RS-W52, ledgered): `check_entity_fields` takes an IANA
+//! probe for sequence-directive tz validation because core is zero-IO and
+//! the zone database lives in dal-pg tzif. The sdk shell passes the
+//! accept-all first-net probe: an invalid tz in a wire directive passes
+//! validation here and is refused at ALLOCATION time by the dal sequence
+//! runtime, which probes with the real tzif database (enforcement of
+//! record). The end-state — threading the brick-level probe through the
+//! router chain — is ledgered frontier in the lane plan.
 
 use primebrick_core::Value;
 use primebrick_core::field_validation::{FieldIssue, check_entity_fields};
@@ -80,7 +89,7 @@ pub fn validate_write_body(
             extra: None,
         });
     };
-    let issues = check_entity_fields(meta, entity_obj, partial);
+    let issues = check_entity_fields(meta, entity_obj, partial, None, &|_| true);
     if !issues.is_empty() {
         return Err(validation_failed(&issues));
     }
@@ -96,7 +105,7 @@ pub fn assert_derived_entity_fields(
     entity: &primebrick_core::OrderedObject,
     partial: bool,
 ) -> Result<(), ValidationError> {
-    let issues = check_entity_fields(meta, entity, partial);
+    let issues = check_entity_fields(meta, entity, partial, None, &|_| true);
     if !issues.is_empty() {
         return Err(validation_failed(&issues));
     }
