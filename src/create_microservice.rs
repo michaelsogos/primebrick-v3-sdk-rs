@@ -83,6 +83,10 @@ pub struct BootRouteSurface {
     /// entityDecls off the handler object) — feed entity/event auto-declare.
     pub entity_names: Vec<String>,
     pub factory_branded: bool,
+    /// wire-shaped entity decl projections for nav derivation — pure data
+    /// (entity_name, service.table_name, meta.navigation) projected from the
+    /// SAME declarations that serve the routes; never a second inventory.
+    pub nav_decls: Vec<Value>,
 }
 
 /// Byte-exact construction rejection of the reference composeRouteHandlers.
@@ -138,6 +142,10 @@ where
     pub health_ping: BoxedBoolFn,
     pub route_surface: BootRouteSurface,
     pub endpoints: Vec<(String, String)>,
+    /// the authored module nav declaration (route_prefixes/access/cosmetic
+    /// leaves) — Null when the module exposes no launcher surface. Entity
+    /// leaves are DERIVED onto it at registration, never hand-written.
+    pub nav: Value,
     pub internal_provenance: String,
     pub migration_engine: Option<E>,
     pub on_ready: Option<BoxedUnitFn>,
@@ -210,6 +218,10 @@ where
         std::time::Duration::from_millis(500),
     );
     provider.refresh().await;
+    // HTTP-signing key source (RS-W44): the reference wires the same vault
+    // window into the wire-signing plane at boot — inbound verification and
+    // outbound signing both draw from it. Measured missing before this wave.
+    crate::http_signing::set_message_key_source(provider.clone());
 
     // 3. module configuration — the config table read rides the scripted port.
     let mut loader = ConfigLoader::new(options.config_repo);
@@ -218,7 +230,20 @@ where
         .await
         .map_err(|e| format!("config load: {e}"))?;
     let nats_url = loader.require("nats_url")?;
-    let base_url = loader.require("service_base_url")?;
+    // Advertise truth composition (arch-dynamic-port-fabric — byte-exact port
+    // of the reference create-microservice.ts): the registered base_url is
+    // DEPLOYMENT truth, not service truth — two instances of the same service
+    // share the config row yet MUST advertise distinct reachable addresses.
+    //   (1) PRIMEBRICK_ADVERTISE_URL — orchestrator-injected deployment truth.
+    //       Boot-construction env, same sanctioned class as DATABASE_URL: the
+    //       container cannot learn its fabric-reachable name from inside, so
+    //       whoever created the container declares it.
+    //   (2) the shared config row `service_base_url` (legacy static shape —
+    //       being migrated away per the dynamic-port doctrine).
+    let base_url = match std::env::var("PRIMEBRICK_ADVERTISE_URL") {
+        Ok(v) => v,
+        Err(_) => loader.require("service_base_url")?,
+    };
     let be_base_url = loader.require("be_base_url")?;
     let http_port: u16 = loader
         .require("http_port")?
@@ -485,6 +510,40 @@ where
         "events",
         Value::object([("emits".to_string(), Value::Array(emits))]),
     );
+
+    // nav derivation (mirror of create-microservice.ts: deriveEntityNav onto
+    // the authored declaration, persisted verbatim in endpoints.nav). The
+    // module-code algebra is a byte port of effectiveModuleCode
+    // (nav-declaration.ts:185-188): the module code IS the service code —
+    // the `<partOf>_` prefix-collapse applies only outside system, and the
+    // system-module grammar is the bare code by contract. Measured port bug
+    // 2026-12-28: the invented `<part_of>/<service>` shape produced label
+    // keys `system/boilerplate.*` that the enrollment validator rejects as
+    // outside the module namespace `boilerplate.*`.
+    if !options.nav.is_null() {
+        let module_code = if options.part_of != "system"
+            && options.part_of != service_name
+            && !options.part_of.is_empty()
+            && service_name.starts_with(&format!("{}_", options.part_of))
+        {
+            options.part_of.clone()
+        } else {
+            service_name.clone()
+        };
+        let opts = Value::object([("module_code".to_string(), Value::string(module_code))]);
+        match crate::nav_derivation::derive_entity_nav(
+            &options.route_surface.nav_decls,
+            &options.nav,
+            &opts,
+        ) {
+            Ok(derived) => {
+                endpoints.insert("nav", derived);
+            }
+            Err(e) => {
+                return Err(format!("nav derivation failed: {e}"));
+            }
+        }
+    }
 
     let mut registrar_config = OrderedObject::new();
     registrar_config.insert("service_code", Value::string(service_name.clone()));

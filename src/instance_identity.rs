@@ -63,6 +63,30 @@ fn raw_hostname() -> String {
     String::new()
 }
 
+/// The ONE canonical pin header name, shared by every plane: the HTTP
+/// proxy reads it off the request (`x-pb-instance-pin`), job trigger lanes
+/// carry it on the triggering event. Transport-level routing metadata —
+/// never sensitive identity, so it travels as a cleartext transport header
+/// by the codec's own classification (like user-agent). The value grammar
+/// is the instance-identity grammar itself: lowercase alphanumeric + dash.
+/// Byte-exact port of the reference `INSTANCE_PIN_HEADER`.
+pub const INSTANCE_PIN_HEADER: &str = "x-pb-instance-pin";
+
+/// The instance-pinned shadow subject for a canonical subject, explicit
+/// instance. Pinned traffic is ephemeral core NATS by construction: stream
+/// captures are per-subject exact and no platform stream ever captures
+/// `pin.>`, so a pinned message can never persist into a durable it does
+/// not belong to. Byte-exact port of the reference `pinSubjectFor`.
+pub fn pin_subject_for_instance(subject: &str, instance_id: &str) -> String {
+    format!("pin.{instance_id}.{subject}")
+}
+
+/// The shadow subject for THIS replica — the reference default
+/// `pinSubjectFor(subject)` with the self identity.
+pub fn pin_subject_for(subject: &str) -> String {
+    pin_subject_for_instance(subject, get_instance_id())
+}
+
 /// The cached per-process instance id — computed once, stable for the boot.
 pub fn get_instance_id() -> &'static str {
     static CACHED: OnceLock<String> = OnceLock::new();
@@ -95,6 +119,23 @@ mod tests {
         assert_eq!(sanitize_token("abc"), "abc");
         assert_eq!(sanitize_token("a___b"), "a-b");
         assert_eq!(sanitize_token(""), "");
+    }
+
+    #[test]
+    fn pin_subject_grammar_matches_reference_shape() {
+        assert_eq!(
+            pin_subject_for_instance("herald.send.email", "abc123def456"),
+            "pin.abc123def456.herald.send.email"
+        );
+        let own = pin_subject_for("svc.subject");
+        let want = format!("pin.{}.svc.subject", get_instance_id());
+        assert_eq!(own, want);
+        assert!(own.starts_with("pin."));
+    }
+
+    #[test]
+    fn pin_header_name_is_the_canonical_contract() {
+        assert_eq!(INSTANCE_PIN_HEADER, "x-pb-instance-pin");
     }
 
     #[test]
