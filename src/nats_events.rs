@@ -12,90 +12,22 @@
 //!   — the split-key dual-control model; partA is the fleet compile-time
 //!   constant, partB never transits on NATS.
 
-use std::collections::HashMap;
+use primebrick_core::{OrderedObject, Value, seal_envelope};
 
-use primebrick_core::{OrderedObject, Value, derive_message_key, seal_envelope};
+use crate::message_key_provider::MessageKeyWindow;
 
 pub const ENTITY_EVENTS_STREAM: &str = "ENTITY_EVENTS";
 pub const ENTITY_EVENTS_FILTER: &str = "events.>";
 pub const ENTITY_EVENTS_MAX_AGE_SECS: u64 = 72 * 3600;
 pub const ENTITY_EVENTS_MAX_MSGS_PER_SUBJECT: i64 = 100;
 
-/// partA — fleet-common derivation root, compile-time constant in EVERY
-/// fabric artifact (TS sdk, python sdk, rust sdk): the same value, never a
-/// per-language fork. Not a credential: useless alone without live access
-/// to partB in PG.
-pub const MESSAGE_KEY_PART_A: &str =
-    "pb-mkroot-v1:8f3c2a91e47b4d06f1a593c7d28b4e05a6c1f902d7b3485e96a0c3d51f2e7b89";
+/// partA — the fleet-common derivation root, defined ONCE in
+/// `message_key_provider` (the faithful contract port) and re-exported here
+/// for the events-emission consumers. Single definition, zero duplication.
+pub use crate::message_key_provider::MESSAGE_KEY_PART_A;
 
 pub fn entity_event_subject(service_code: &str, entity: &str, uuid_value: &str) -> String {
     format!("events.{service_code}.{entity}.{uuid_value}")
-}
-
-/// The material the reader hands to the provider — generation keys as
-/// (generation, partB) pairs plus the current generation pointer. In the
-/// reference the provider owns the reader callable; here the caller owns
-/// reading and the provider owns derivation+cache only — same separation,
-/// refresh-after-rotation equally supported (re-read, re-refresh).
-pub struct MessageKeyMaterial {
-    pub generation: Option<i64>,
-    pub generations: Vec<(i64, String)>,
-}
-
-/// Mirror of the sdk-py MessageKeyProvider: derivation + generation cache.
-pub struct MessageKeyProvider {
-    part_a: String,
-    keys: HashMap<i64, [u8; 32]>,
-    current_generation: Option<i64>,
-}
-
-impl Default for MessageKeyProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MessageKeyProvider {
-    pub fn new() -> Self {
-        Self {
-            part_a: MESSAGE_KEY_PART_A.to_string(),
-            keys: HashMap::new(),
-            current_generation: None,
-        }
-    }
-
-    pub fn refresh(&mut self, material: Option<&MessageKeyMaterial>) {
-        self.keys.clear();
-        self.current_generation = None;
-        let Some(material) = material else { return };
-        for (generation, part_b) in &material.generations {
-            if !part_b.is_empty() {
-                self.keys.insert(
-                    *generation,
-                    derive_message_key(&self.part_a, part_b, *generation),
-                );
-            }
-        }
-        if let Some(generation) = material.generation
-            && self.keys.contains_key(&generation)
-        {
-            self.current_generation = Some(generation);
-        }
-    }
-
-    pub fn ready(&self) -> bool {
-        self.current_generation.is_some()
-    }
-
-    /// Publishers seal ONLY with the current generation.
-    pub fn current_key(&self) -> Option<([u8; 32], i64)> {
-        let generation = self.current_generation?;
-        self.keys.get(&generation).map(|k| (*k, generation))
-    }
-
-    pub fn key_for_generation(&self, generation: i64) -> Option<Vec<u8>> {
-        self.keys.get(&generation).map(|k| k.to_vec())
-    }
 }
 
 /// Stream ensure — idempotent boot pattern: create when absent, never
@@ -124,14 +56,14 @@ pub async fn ensure_entity_events_stream(
 /// this port raises its own failures honestly.
 pub struct NatsEntityEventPort<'a> {
     js: async_nats::jetstream::Context,
-    provider: &'a MessageKeyProvider,
+    provider: &'a (dyn MessageKeyWindow + Send + Sync),
     service_code: String,
 }
 
 impl<'a> NatsEntityEventPort<'a> {
     pub fn new(
         js: async_nats::jetstream::Context,
-        provider: &'a MessageKeyProvider,
+        provider: &'a (dyn MessageKeyWindow + Send + Sync),
         service_code: &str,
     ) -> Self {
         Self {
@@ -175,7 +107,7 @@ impl<'a> NatsEntityEventPort<'a> {
             }
         }
 
-        let (key, generation) = self.provider.current_key().ok_or(
+        let (key, generation) = self.provider.window_current_key().ok_or(
             "MESSAGE_KEY_PROVIDER_UNAVAILABLE: no current generation — cannot seal outbound message",
         )?;
         let sealed = seal_envelope(&key, generation, &Value::Object(stamped), &[]);
@@ -201,7 +133,7 @@ impl<'a> primebrick_dal_pg::entity_events::EntityEventPort for NatsEntityEventPo
 
 pub fn make_nats_entity_event_port<'a>(
     js: async_nats::jetstream::Context,
-    provider: &'a MessageKeyProvider,
+    provider: &'a (dyn MessageKeyWindow + Send + Sync),
     service_code: &str,
 ) -> NatsEntityEventPort<'a> {
     NatsEntityEventPort::new(js, provider, service_code)

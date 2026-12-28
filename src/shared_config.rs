@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 use futures_util::StreamExt;
 use primebrick_core::{OrderedObject, Value};
 
-use crate::nats_events::MessageKeyProvider;
+use crate::message_key_provider::MessageKeyWindow;
 use crate::service_registrar::{call_nats, decode_inbound_message};
 
 pub const SHARED_CONFIG_SUBJECT: &str = "config.get";
@@ -30,7 +30,7 @@ pub const SHARED_CONFIG_TIMEOUT_MS: u64 = 5000;
 /// rather than assuming the whole object is populated.
 pub async fn fetch_shared_config(
     nc: &async_nats::Client,
-    key_provider: &MessageKeyProvider,
+    key_provider: &impl MessageKeyWindow,
 ) -> Value {
     let response = call_nats(
         nc,
@@ -70,14 +70,15 @@ impl Drop for ConfigChangedSubscription {
 /// Subscribe to config.changed broadcasts — unqueued, every instance
 /// receives. The frame must open through the fabric envelope; malformed or
 /// unauthenticated traffic is a no-op, never a trigger.
-pub async fn subscribe_config_changed<H, F>(
+pub async fn subscribe_config_changed<H, F, P>(
     nc: &async_nats::Client,
-    key_provider: Arc<MessageKeyProvider>,
+    key_provider: Arc<P>,
     handler: H,
 ) -> Result<ConfigChangedSubscription, String>
 where
     H: Fn(Value) -> F + Send + 'static,
     F: std::future::Future<Output = ()> + Send + 'static,
+    P: MessageKeyWindow + Send + Sync + 'static,
 {
     let mut sub = nc
         .subscribe(CONFIG_CHANGED_SUBJECT)

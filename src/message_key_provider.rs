@@ -190,12 +190,9 @@ impl crate::http_signing::MessageKeySource for MessageKeyProvider {
 }
 
 /// Read-side window view — the minimal surface the wire codec (seal/open)
-/// consumes. Both provider implementations satisfy it: the faithful
-/// reader-fed provider of this module (boot-wired, reference shape) and the
-/// directly-fed derivation cache in nats_events (fixture/driver side, fed
-/// material in hand). The trait exists so the codec never cares which
-/// management machinery produced the window — convergence without
-/// behavioral change on either side.
+/// consumes. The trait exists so the codec never cares which management
+/// machinery produced the window. (RS-W51 D3: the duplicated simplified
+/// provider in nats_events was deleted — this module is the single home.)
 pub trait MessageKeyWindow {
     fn window_current_key(&self) -> Option<([u8; 32], i64)>;
     fn window_key_for_generation(&self, generation: i64) -> Option<[u8; 32]>;
@@ -207,19 +204,6 @@ impl MessageKeyWindow for MessageKeyProvider {
     }
     fn window_key_for_generation(&self, generation: i64) -> Option<[u8; 32]> {
         self.key_for_generation(generation)
-    }
-}
-
-impl MessageKeyWindow for crate::nats_events::MessageKeyProvider {
-    fn window_current_key(&self) -> Option<([u8; 32], i64)> {
-        self.current_key()
-    }
-    fn window_key_for_generation(&self, generation: i64) -> Option<[u8; 32]> {
-        self.key_for_generation(generation).map(|k| {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&k[..32]);
-            out
-        })
     }
 }
 
