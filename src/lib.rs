@@ -19,6 +19,7 @@ pub mod http_server;
 pub mod http_signing;
 pub mod inspect_format;
 pub mod instance_identity;
+pub mod kms_mesh;
 pub mod logger;
 pub mod message_key_provider;
 pub mod mfa_step_up;
