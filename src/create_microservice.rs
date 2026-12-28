@@ -513,13 +513,22 @@ where
 
     // nav derivation (mirror of create-microservice.ts: deriveEntityNav onto
     // the authored declaration, persisted verbatim in endpoints.nav). The
-    // module-code algebra mirrors effectiveModuleCode: a shared-system module
-    // (part_of != own code) is `<part_of>/<service_code>` — two-segment.
+    // module-code algebra is a byte port of effectiveModuleCode
+    // (nav-declaration.ts:185-188): the module code IS the service code —
+    // the `<partOf>_` prefix-collapse applies only outside system, and the
+    // system-module grammar is the bare code by contract. Measured port bug
+    // 2026-12-28: the invented `<part_of>/<service>` shape produced label
+    // keys `system/boilerplate.*` that the enrollment validator rejects as
+    // outside the module namespace `boilerplate.*`.
     if !options.nav.is_null() {
-        let module_code = if options.part_of.is_empty() || options.part_of == service_name {
-            service_name.clone()
+        let module_code = if options.part_of != "system"
+            && options.part_of != service_name
+            && !options.part_of.is_empty()
+            && service_name.starts_with(&format!("{}_", options.part_of))
+        {
+            options.part_of.clone()
         } else {
-            format!("{}/{service_name}", options.part_of)
+            service_name.clone()
         };
         let opts = Value::object([("module_code".to_string(), Value::string(module_code))]);
         match crate::nav_derivation::derive_entity_nav(
