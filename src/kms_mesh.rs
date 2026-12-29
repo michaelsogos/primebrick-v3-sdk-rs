@@ -426,6 +426,7 @@ impl FieldKeyCustody for MeshDekCustody<'_> {
         Box::pin(async move {
             if !identifier_re().is_match(schema) {
                 return Err(DalError {
+                    detail: None,
                     js_name: None,
                     code: None,
                     message: format!("invalid schema identifier: {schema}"),
@@ -439,6 +440,7 @@ impl FieldKeyCustody for MeshDekCustody<'_> {
             )
             .await
             .map_err(|e| DalError {
+                detail: None,
                 js_name: None,
                 code: None,
                 message: format!("crypto key read for subject {subject} failed: {e}"),
@@ -453,6 +455,7 @@ impl FieldKeyCustody for MeshDekCustody<'_> {
                 }
                 if let Some(wrapped_text) = wrapped {
                     return self.provider.unwrap(&wrapped_text).map_err(|e| DalError {
+                        detail: None,
                         js_name: Some(e.class_name()),
                         code: None,
                         message: e.to_string(),
@@ -466,6 +469,7 @@ impl FieldKeyCustody for MeshDekCustody<'_> {
             // fleet-wide.
             let dek = random_bytes(DEK_BYTES);
             let wrapped = self.provider.wrap(&dek).map_err(|e| DalError {
+                detail: None,
                 js_name: Some(e.class_name()),
                 code: None,
                 message: e.to_string(),
@@ -478,6 +482,7 @@ impl FieldKeyCustody for MeshDekCustody<'_> {
         )
         .await
         .map_err(|e| DalError {
+            detail: None,
             js_name: None,
             code: None,
             message: format!("crypto key insert for subject {subject} failed: {e}"),
@@ -489,6 +494,7 @@ impl FieldKeyCustody for MeshDekCustody<'_> {
             )
             .await
             .map_err(|e| DalError {
+                detail: None,
                 js_name: None,
                 code: None,
                 message: format!("crypto key re-read for subject {subject} failed: {e}"),
@@ -497,6 +503,7 @@ impl FieldKeyCustody for MeshDekCustody<'_> {
                 let winner_wrapped: Option<String> = winner_row.get(1);
                 if let Some(winner_text) = winner_wrapped {
                     return self.provider.unwrap(&winner_text).map_err(|e| DalError {
+                        detail: None,
                         js_name: Some(e.class_name()),
                         code: None,
                         message: e.to_string(),
@@ -504,6 +511,7 @@ impl FieldKeyCustody for MeshDekCustody<'_> {
                 }
             }
             Err(DalError {
+                detail: None,
                 js_name: None,
                 code: None,
                 message: format!(
