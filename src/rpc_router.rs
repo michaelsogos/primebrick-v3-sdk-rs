@@ -1179,6 +1179,11 @@ async fn dispatch(
                 .cloned();
             crate::session_context::session_from_user(u, client_session_id)
         });
+        // Operational request evidence at debug level — the line the
+        // telemetry log_level gates: invisible at the default floor, present
+        // once the shared config says debug. One line per dispatched
+        // request, never per retry or sub-step.
+        crate::logger::debug(&format!("rpc {} {}", req.method, req.path));
         let result = if let Some(session) = session {
             crate::session_context::run_with_session(session, (route.handler)(ctx)).await?
         } else {

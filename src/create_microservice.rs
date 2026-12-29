@@ -292,6 +292,18 @@ where
     //     the log at first traffic.
     crate::nats_events::wire_entity_events(&nc, provider.clone(), &service_name).await;
 
+    // 7e. shared config plane — the reference boot step (create-microservice.ts
+    //     lines 801-870): boot fetch with race retry, live telemetry
+    //     application, config.changed convergence subscription, adaptive
+    //     reconcile. Tolerant by construction — never a boot failure.
+    crate::config_plane::wire_config_plane(
+        &nc,
+        provider.clone(),
+        &service_name,
+        &options.service_version,
+    )
+    .await;
+
     // 10. route composition — the factory-brand invariant is enforced at
     //     construction for every boot, exactly like the reference
     //     composeRouteHandlers throw inside the docs-pack composition.

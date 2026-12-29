@@ -141,3 +141,60 @@ pub fn get_shared_config() -> Result<Value, String> {
         None => Err("Shared config cache is not initialized".to_string()),
     }
 }
+
+// ── boot/reload consumers (RS-P3) ───────────────────────────────────────────
+
+/// Tri-state fetch for the boot/reload path — the evolved reference
+/// (security-lane TASK 25, ratifica A+D): `None` is FAILURE — timeout, no
+/// responder, error envelope — never configuration; `Some` is DOWNLOADED
+/// TRUTH even when empty. A failed reload must leave the last known-good
+/// snapshot untouched, which is impossible when failure and empty truth
+/// collapse into the same shape. The legacy empty-on-failure fetch above
+/// stays frozen: the config-resolution conformance surface measures it.
+pub async fn fetch_shared_config_tristate(
+    nc: &async_nats::Client,
+    key_provider: &impl MessageKeyWindow,
+) -> Option<Value> {
+    let response = call_nats(
+        nc,
+        key_provider,
+        SHARED_CONFIG_SUBJECT,
+        &Value::object([]),
+        SHARED_CONFIG_TIMEOUT_MS,
+    )
+    .await;
+    match response {
+        Ok(v) if v.as_object().is_some() => Some(v),
+        _ => None,
+    }
+}
+
+/// Numeric coercion of `config_version` at the consumer boundary — the
+/// security-lane bigint lesson: the ext-json wire carries integers in
+/// representations the consumer must coerce ONCE, at the edge. Epoch-ms fits
+/// exactly in f64 (2^53), so the numeric channel is lossless here.
+pub fn config_version_of(config: &Value) -> Option<f64> {
+    config
+        .as_object()
+        .and_then(|o| o.get("config_version"))
+        .and_then(|v| match v {
+            Value::Number(n) => Some(*n),
+            // BigInt IS the wire shape of integer numerics — epoch-ms versions
+            // arrive here, never in Number (the security-lane bigint lesson,
+            // measured live 2026-12-29: the uncoerced read never converges).
+            Value::BigInt(b) => b.to_string().parse::<f64>().ok(),
+            Value::Str(s) => s.parse::<f64>().ok(),
+            _ => None,
+        })
+}
+
+/// The telemetry log_level extraction — `telemetry` is the nested block the
+/// BE assembles from the config rows (never a top-level key).
+pub fn telemetry_log_level(config: &Value) -> Option<String> {
+    config
+        .as_object()
+        .and_then(|o| o.get("telemetry"))
+        .and_then(|t| t.as_object())
+        .and_then(|t| t.get("log_level"))
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+}
