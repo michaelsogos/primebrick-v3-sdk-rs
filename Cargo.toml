@@ -8,6 +8,14 @@ publish = false
 description = "microservice shell of the Primebrick fabric — boot, HTTP, NATS, config, lifecycle"
 
 # Dependency admission per-slice (plan §8.3) — exact pins only, never ranges.
+[dev-dependencies]
+# RS-W56 — integration-test visibility ONLY: the SAME libraries already
+# ratified in dependency scope at the SAME exact pins (ledger arch-polyglot-
+# rust-microservices.md RS-W56). Zero new admissions, zero version drift.
+primebrick-core = { path = "../primebrick-v3-core-rs" }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+tokio = { version = "=1.54.2", features = ["rt", "time"] }
+
 [dependencies]
 primebrick-core = { path = "../primebrick-v3-core-rs" }
 primebrick-dal-pg = { path = "../primebrick-v3-dal-rs/crates/primebrick-dal-pg" }
