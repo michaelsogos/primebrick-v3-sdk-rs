@@ -1165,7 +1165,25 @@ async fn dispatch(
             res_headers: res_headers.clone(),
             raw_response: raw_response.clone(),
         };
-        let result = (route.handler)(ctx).await?;
+        // Mirror the authenticated user into the task-local session so dal
+        // writes can call require_actor() for audit stamping — the faithful
+        // port of rpc-router.ts:800-824. Public routes run WITHOUT a session
+        // by design: require_actor() correctly panics there, exactly like
+        // the reference throw. The wrap covers the handler invocation and
+        // everything it awaits — never the response finalization above.
+        let session = ctx.user.as_ref().map(|u| {
+            let client_session_id = ctx
+                .headers
+                .get("x-client-session")
+                .filter(|s| !s.is_empty())
+                .cloned();
+            crate::session_context::session_from_user(u, client_session_id)
+        });
+        let result = if let Some(session) = session {
+            crate::session_context::run_with_session(session, (route.handler)(ctx)).await?
+        } else {
+            (route.handler)(ctx).await?
+        };
 
         {
             let deposited = raw_response.lock().expect("raw response lock").take();

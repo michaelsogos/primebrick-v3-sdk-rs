@@ -32,6 +32,7 @@ pub mod rpc_router;
 pub mod secret_vault;
 pub mod service_registrar;
 pub mod service_routes;
+pub mod session_context;
 pub mod shared_config;
 pub mod sse_writer;
 pub mod traffic;
