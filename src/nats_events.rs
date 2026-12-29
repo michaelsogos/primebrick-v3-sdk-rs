@@ -138,3 +138,63 @@ pub fn make_nats_entity_event_port<'a>(
 ) -> NatsEntityEventPort<'a> {
     NatsEntityEventPort::new(js, provider, service_code)
 }
+
+// ── boot wiring + composition seam — mirror of nats_events.py ───────────────
+
+use std::sync::{Arc, OnceLock};
+
+use crate::message_key_provider::MessageKeyProvider;
+
+/// The process-global wiring state: the provider Arc kept alive so the port
+/// can borrow it for the process lifetime, and the installed port singleton
+/// every service composition reads. None before wiring — writes are eventless
+/// by construction, exactly like the reference.
+static WIRING_PROVIDER: OnceLock<Arc<MessageKeyProvider>> = OnceLock::new();
+static ENTITY_EVENT_PORT: OnceLock<
+    Arc<dyn primebrick_dal_pg::entity_events::EntityEventPort + Send + Sync>,
+> = OnceLock::new();
+
+/// The composition-time read seam — mirror of python `get_entity_event_port`:
+/// services pass this into `with_event_port(...)` at construction. None before
+/// wiring: writes are eventless by construction, never a boot failure.
+pub fn get_entity_event_port()
+-> Option<Arc<dyn primebrick_dal_pg::entity_events::EntityEventPort + Send + Sync>> {
+    ENTITY_EVENT_PORT.get().cloned()
+}
+
+/// The boot wiring — mirror of python `wire_entity_events` (itself the mirror
+/// of wireEntityEventEmission + the onConnect effects):
+///
+/// 1. ensure the ENTITY_EVENTS stream (idempotent — failure tolerated here,
+///    loud at first traffic exactly like the reference);
+/// 2. construct the emission port over the boot key provider — the SAME
+///    singleton the fabric message sealing already uses: entity events are
+///    fabric-sealed traffic, never a second key chain;
+/// 3. install the singleton every service composition reads. Idempotent by
+///    construction: a second wiring is a no-op.
+///
+/// The python reference wraps the port in a sync fire-and-forget adapter
+/// because its services are sync-callers; the rust write path is async
+/// end-to-end and the dal already awaits-and-swallows — no wrapper exists
+/// here because no impedance mismatch exists.
+pub async fn wire_entity_events(
+    nc: &async_nats::Client,
+    provider: Arc<MessageKeyProvider>,
+    service_code: &str,
+) {
+    if ENTITY_EVENT_PORT.get().is_some() {
+        return;
+    }
+    let js = async_nats::jetstream::new(nc.clone());
+    if let Err(exc) = ensure_entity_events_stream(&js).await {
+        eprintln!(
+            "[entity-events] ENTITY_EVENTS stream ensure failed at boot — first traffic retries honestly: {exc}"
+        );
+    }
+    let _ = WIRING_PROVIDER.set(provider);
+    let provider_static: &'static (dyn MessageKeyWindow + Send + Sync) =
+        WIRING_PROVIDER.get().expect("just wired").as_ref();
+    let port: Arc<dyn primebrick_dal_pg::entity_events::EntityEventPort + Send + Sync> =
+        Arc::new(NatsEntityEventPort::new(js, provider_static, service_code));
+    let _ = ENTITY_EVENT_PORT.set(port);
+}

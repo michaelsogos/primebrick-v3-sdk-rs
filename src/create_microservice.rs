@@ -284,6 +284,14 @@ where
         nc.flush().await.map_err(|e| format!("flush: {e}"))?;
     }
 
+    // 7d. entity-events emission wiring — mirror of the reference boot step
+    //     (create-microservice.py:201-212): stream ensure + emission port over
+    //     the SAME boot key provider + the process-global singleton every
+    //     service composition reads. Tolerant exactly like the reference: a
+    //     wiring failure never fails the boot — writes stay eventless, loud in
+    //     the log at first traffic.
+    crate::nats_events::wire_entity_events(&nc, provider.clone(), &service_name).await;
+
     // 10. route composition — the factory-brand invariant is enforced at
     //     construction for every boot, exactly like the reference
     //     composeRouteHandlers throw inside the docs-pack composition.
