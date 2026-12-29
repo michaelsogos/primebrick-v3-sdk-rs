@@ -167,6 +167,10 @@ pub struct PipelineError {
     pub message: String,
     pub internal_code: Option<String>,
     pub status: Option<u16>,
+    /// The dal wire DETAIL payload (pg_raise jsonb as Value::Str) carried
+    /// lossless from the service layer — the crash boundary hands it to
+    /// map_dal_error, which parses it once. Never inspected in transit.
+    pub detail: Option<Value>,
 }
 
 impl PipelineError {
@@ -176,6 +180,7 @@ impl PipelineError {
             message: message.to_string(),
             internal_code: None,
             status: None,
+            detail: None,
         }
     }
 }
@@ -406,11 +411,26 @@ pub async fn handle_request(config: &ServerConfig, req: &mut HttpRequest, res: &
 }
 
 /// The crash boundary — the DAL error mapper runs BEFORE the crash-mapping
-/// fallback, and its None outcome (unmapped) is what falls through. Boundary
-/// honesty: no error type in the current rs pipeline carries dal attributes,
-/// so the mapper outcome is structurally None — the census port lands with
-/// the dal-error-mapping wave, never a stubbed pass-through.
+/// fallback, mirror of the reference http-server.ts catch (:225): errors
+/// carrying dal attributes (ERR-class codes + the pg_raise detail payload)
+/// are served as typed RFC 7807 responses — never re-wrapped, never 500/401.
+/// The mapper's None outcome (not a dal-owned code) is what falls through.
 fn crash_mapping(res: &mut HttpResponse, path: &str, err: PipelineError) {
+    if let Some(mapped) = crate::dal_error_mapper::map_dal_error(
+        &crate::dal_error_mapper::DalErrorFact {
+            message: err.message.clone(),
+            code: err.internal_code.clone(),
+            detail: err.detail.clone(),
+        },
+        Some(path),
+    ) {
+        res.write_head(
+            mapped.status as u16,
+            &[("content-type", "application/json")],
+        );
+        res.end(ext_json_stringify(&mapped.body, None).as_bytes());
+        return;
+    }
     let status = err.status.unwrap_or(if err.internal_code.is_some() {
         401
     } else {
