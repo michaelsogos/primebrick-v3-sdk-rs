@@ -893,6 +893,7 @@ pub fn parse_bulk_items(body: &Value) -> Result<Value, ValidatorThrow> {
         return Err(ValidatorThrow {
             message: "Body must be { items: [{ uuid, version }] } — 1..100 items".to_string(),
             issues: None,
+            preformed: None,
         });
     }
     Ok(Value::Array(parsed))
@@ -902,6 +903,7 @@ fn throw_validation(message: impl Into<String>) -> ValidatorThrow {
     ValidatorThrow {
         message: message.into(),
         issues: None,
+        preformed: None,
     }
 }
 
@@ -1583,26 +1585,65 @@ pub fn make_entity_router(
     }
 
     // create — 201 with the created body verbatim, never the success envelope.
-    let envelope_validator =
-        |schema: Option<crate::rpc_router::BodyValidatorFn>| -> crate::rpc_router::BodyValidatorFn {
-            Arc::new(move |raw: Value| {
-                let validated = match &schema {
-                    Some(v) => v(raw)?,
-                    None => raw,
-                };
-                let has_entity = validated
-                    .as_object()
-                    .map(|o| o.get("entity").is_some())
-                    .unwrap_or(false);
-                if !has_entity {
+    // The validation composition mirrors entity-router.js:743-770/875-900
+    // exactly: a hand schema wins shape, the meta-derived validator is the
+    // fallback when no schema is declared, and meta-derived invariants run
+    // on the RAW wire entity even when a schema exists — the entity contract
+    // can never be bypassed by declaring one.
+    let meta_for_validation = cfg.meta.clone();
+    let envelope_validator = |schema: Option<crate::rpc_router::BodyValidatorFn>,
+                              partial: bool|
+     -> crate::rpc_router::BodyValidatorFn {
+        let meta = meta_for_validation.clone();
+        let has_meta = meta.as_object().and_then(|m| m.get("columns")).is_some();
+        let meta_fallback = meta.clone();
+        Arc::new(move |raw: Value| {
+            let validated = match &schema {
+                Some(v) => v(raw.clone())?,
+                None if has_meta => {
+                    match crate::entity_field_validator::validate_write_body(
+                        &meta_fallback,
+                        &raw,
+                        partial,
+                    ) {
+                        Ok(v) => v,
+                        Err(ve) => {
+                            return Err(ValidatorThrow {
+                                message: ve.message.clone(),
+                                issues: None,
+                                preformed: Some(Box::new(ve)),
+                            });
+                        }
+                    }
+                }
+                None => raw.clone(),
+            };
+            let has_entity = validated
+                .as_object()
+                .map(|o| o.get("entity").is_some())
+                .unwrap_or(false);
+            if !has_entity {
+                return Err(ValidatorThrow::plain(
+                    "Body must be the { entity } envelope".to_string(),
+                ));
+            }
+            if schema.is_some() && has_meta {
+                let raw_entity = raw.as_object().and_then(|o| o.get("entity"));
+                if let Some(entity_obj) = raw_entity.and_then(Value::as_object)
+                    && let Err(ve) = crate::entity_field_validator::assert_derived_entity_fields(
+                        &meta, entity_obj, partial,
+                    )
+                {
                     return Err(ValidatorThrow {
-                        message: "Body must be the { entity } envelope".to_string(),
+                        message: ve.message.clone(),
                         issues: None,
+                        preformed: Some(Box::new(ve)),
                     });
                 }
-                Ok(validated)
-            })
-        };
+            }
+            Ok(validated)
+        })
+    };
 
     {
         let svc = service.clone();
@@ -1637,7 +1678,7 @@ pub fn make_entity_router(
                     }
                 }) as BoxFuture<'static, OpResult>
             },
-            envelope_validator(schemas.create_body.clone())
+            envelope_validator(schemas.create_body.clone(), false)
         );
     }
 
@@ -1666,7 +1707,7 @@ pub fn make_entity_router(
                     }
                 }) as BoxFuture<'static, OpResult>
             },
-            envelope_validator(schemas.update_body.clone())
+            envelope_validator(schemas.update_body.clone(), true)
         );
     }
 
@@ -1890,8 +1931,35 @@ pub fn make_entity_router(
                     }
                 }) as BoxFuture<'static, OpResult>
             },
-            Arc::new(move |raw: Value| parse_bulk_update(&raw, allowlist.as_ref()))
-                as crate::rpc_router::BodyValidatorFn
+            {
+                let meta_bulk = cfg.meta.clone();
+                let has_meta_bulk = meta_bulk
+                    .as_object()
+                    .and_then(|m| m.get("columns"))
+                    .is_some();
+                Arc::new(move |raw: Value| {
+                    let validated = parse_bulk_update(&raw, allowlist.as_ref())?;
+                    if has_meta_bulk {
+                        let set = validated
+                            .as_object()
+                            .and_then(|o| o.get("set"))
+                            .and_then(Value::as_object);
+                        if let Some(set_obj) = set
+                            && let Err(ve) =
+                                crate::entity_field_validator::assert_derived_entity_fields(
+                                    &meta_bulk, set_obj, true,
+                                )
+                        {
+                            return Err(ValidatorThrow {
+                                message: ve.message.clone(),
+                                issues: None,
+                                preformed: Some(Box::new(ve)),
+                            });
+                        }
+                    }
+                    Ok(validated)
+                }) as crate::rpc_router::BodyValidatorFn
+            } as crate::rpc_router::BodyValidatorFn
         );
     }
 

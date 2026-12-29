@@ -83,15 +83,34 @@ pub struct ValidationIssue {
 }
 
 /// The validator-thrown shape — a plain message or a structural issues list.
+/// `preformed` is the lossless channel for validators that already produce
+/// the reference ValidationError shape byte-exactly (the entity-field
+/// validator ports: prefixed message AND typed extra.issues) — the taxonomy
+/// adopts it verbatim instead of rebuilding detail from the issue rows.
 #[derive(Debug)]
 pub struct ValidatorThrow {
     pub message: String,
     pub issues: Option<Vec<ValidationIssue>>,
+    pub preformed: Option<Box<ValidationError>>,
+}
+
+impl ValidatorThrow {
+    /// Plain-message construction — the shape schema validators throw.
+    pub fn plain(message: String) -> Self {
+        Self {
+            message,
+            issues: None,
+            preformed: None,
+        }
+    }
 }
 
 /// Wrap a validator throw into a ValidationError: issues become {path, code,
 /// message} rows in extra.issues and detail is the joined human summary.
 pub fn to_validation_error(exc: ValidatorThrow) -> ValidationError {
+    if let Some(preformed) = exc.preformed {
+        return *preformed;
+    }
     if let Some(issues) = exc.issues
         && !issues.is_empty()
     {
