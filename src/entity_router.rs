@@ -1142,10 +1142,10 @@ fn param_lookup(ctx: &RpcContext, name: &str) -> Option<String> {
 /// body passes through.
 #[derive(Clone, Default)]
 pub struct EntitySchemas {
-    pub list_query: Option<Arc<dyn Fn(Value) -> Value + Send + Sync>>,
-    pub export_query: Option<Arc<dyn Fn(Value) -> Value + Send + Sync>>,
-    pub create_body: Option<Arc<dyn Fn(Value) -> Value + Send + Sync>>,
-    pub update_body: Option<Arc<dyn Fn(Value) -> Value + Send + Sync>>,
+    pub list_query: Option<crate::rpc_router::BodyValidatorFn>,
+    pub export_query: Option<crate::rpc_router::BodyValidatorFn>,
+    pub create_body: Option<crate::rpc_router::BodyValidatorFn>,
+    pub update_body: Option<crate::rpc_router::BodyValidatorFn>,
 }
 
 /// makeEntityRouter — builds the CRUD routes whose registration is
@@ -1285,7 +1285,9 @@ pub fn make_entity_router(
             Box::pin(async move {
                 let parsed = parse_bracket_query(&ctx.query_pairs);
                 let q = match &list_query_schema {
-                    Some(v) => v(parsed),
+                    Some(v) => v(parsed).map_err(|t| {
+                        RouterError::Validation(crate::rpc_router::to_validation_error(t))
+                    })?,
                     None => parsed,
                 };
                 match &svc.list {
@@ -1581,25 +1583,26 @@ pub fn make_entity_router(
     }
 
     // create — 201 with the created body verbatim, never the success envelope.
-    let envelope_validator = |schema: Option<Arc<dyn Fn(Value) -> Value + Send + Sync>>| -> crate::rpc_router::BodyValidatorFn {
-        Arc::new(move |raw: Value| {
-            let validated = match &schema {
-                Some(v) => v(raw),
-                None => raw,
-            };
-            let has_entity = validated
-                .as_object()
-                .map(|o| o.get("entity").is_some())
-                .unwrap_or(false);
-            if !has_entity {
-                return Err(ValidatorThrow {
-                    message: "Body must be the { entity } envelope".to_string(),
-                    issues: None,
-                });
-            }
-            Ok(validated)
-        })
-    };
+    let envelope_validator =
+        |schema: Option<crate::rpc_router::BodyValidatorFn>| -> crate::rpc_router::BodyValidatorFn {
+            Arc::new(move |raw: Value| {
+                let validated = match &schema {
+                    Some(v) => v(raw)?,
+                    None => raw,
+                };
+                let has_entity = validated
+                    .as_object()
+                    .map(|o| o.get("entity").is_some())
+                    .unwrap_or(false);
+                if !has_entity {
+                    return Err(ValidatorThrow {
+                        message: "Body must be the { entity } envelope".to_string(),
+                        issues: None,
+                    });
+                }
+                Ok(validated)
+            })
+        };
 
     {
         let svc = service.clone();

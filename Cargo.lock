@@ -1496,6 +1496,7 @@ dependencies = [
  "primebrick-core",
  "primebrick-dal-macros",
  "primebrick-decimal",
+ "regex",
  "sha2",
  "time",
  "tokio",
