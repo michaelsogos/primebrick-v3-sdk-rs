@@ -81,13 +81,15 @@ pub fn invalidate_auth_config() {
 
 // ── 2. user serialization/deserialization ───────────────────────────────────
 
-const HEADER_FIELDS: [&str; 11] = [
+const HEADER_FIELDS: [&str; 13] = [
     "user_id",
     "email",
     "name",
     "roles",
     "idp_code",
     "idp_org",
+    "org_uuid",
+    "team_uuids",
     "idp_username",
     "permissions",
     "is_admin",
@@ -103,6 +105,8 @@ fn default_header_name(field: &str) -> &'static str {
         "roles" => "x-user-roles",
         "idp_code" => "x-user-idp-code",
         "idp_org" => "x-user-idp-org",
+        "org_uuid" => "x-user-org-uuid",
+        "team_uuids" => "x-user-team-uuids",
         "idp_username" => "x-user-idp-username",
         "permissions" => "x-user-permissions",
         "is_admin" => "x-user-is-admin",
@@ -179,6 +183,21 @@ pub fn serialize_auth_user_to_headers(user: &Value, config: &Value) -> Value {
     headers.insert(name_of("idp_code"), Value::string(idp_code));
     if let Some(org) = truthy_string(user_get(user, "idp_org")) {
         headers.insert(name_of("idp_org"), Value::string(org));
+    }
+    if let Some(org_uuid) = truthy_string(user_get(user, "org_uuid")) {
+        headers.insert(name_of("org_uuid"), Value::string(org_uuid));
+    }
+    // length-based emission exactly like the reference: a non-empty array
+    // always emits the joined header, an absent or empty one never does.
+    if let Some(Value::Array(items)) = user_get(user, "team_uuids")
+        && !items.is_empty()
+    {
+        let joined = items
+            .iter()
+            .map(|v| v.as_str().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(",");
+        headers.insert(name_of("team_uuids"), Value::string(joined));
     }
     if let Some(username) = truthy_string(user_get(user, "idp_username")) {
         headers.insert(name_of("idp_username"), Value::string(username));
@@ -271,6 +290,23 @@ pub fn deserialize_auth_user_from_headers(headers: &Value, config: &Value) -> Va
         Some(v) => user.insert("idp_org", Value::string(v)),
         None => user.insert("idp_org", Value::Null),
     }
+    // org_uuid/team_uuids are always present in the decoded user — null and
+    // empty-list when the wire does not carry them, never absent keys.
+    match get("org_uuid") {
+        Some(v) => user.insert("org_uuid", Value::string(v)),
+        None => user.insert("org_uuid", Value::Null),
+    }
+    let team_str = get("team_uuids").unwrap_or("");
+    let team_uuids: Vec<Value> = if team_str.is_empty() {
+        Vec::new()
+    } else {
+        team_str
+            .split(',')
+            .filter(|t| !t.is_empty())
+            .map(Value::string)
+            .collect()
+    };
+    user.insert("team_uuids", Value::Array(team_uuids));
     match get("idp_username") {
         Some(v) => user.insert("idp_username", Value::string(v)),
         None => user.insert("idp_username", Value::Null),
