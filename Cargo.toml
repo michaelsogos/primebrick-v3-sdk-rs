@@ -1,10 +1,11 @@
 [package]
 name = "primebrick-sdk"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-publish = false
+repository = "https://github.com/michaelsogos/primebrick-v3-sdk-rs"
+homepage = "https://docs.primebrick.dev"
 description = "microservice shell of the Primebrick fabric — boot, HTTP, NATS, config, lifecycle"
 
 # Dependency admission per-slice (plan §8.3) — exact pins only, never ranges.
@@ -12,13 +13,13 @@ description = "microservice shell of the Primebrick fabric — boot, HTTP, NATS,
 # RS-W56 — integration-test visibility ONLY: the SAME libraries already
 # ratified in dependency scope at the SAME exact pins (ledger arch-polyglot-
 # rust-microservices.md RS-W56). Zero new admissions, zero version drift.
-primebrick-core = { path = "../primebrick-v3-core-rs" }
+primebrick-core = { path = "../primebrick-v3-core-rs", version = "=3.0.0" }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 tokio = { version = "=1.54.2", features = ["rt", "time"] }
 
 [dependencies]
-primebrick-core = { path = "../primebrick-v3-core-rs" }
-primebrick-dal-pg = { path = "../primebrick-v3-dal-rs/crates/primebrick-dal-pg" }
+primebrick-core = { path = "../primebrick-v3-core-rs", version = "=3.0.0" }
+primebrick-dal-pg = { path = "../primebrick-v3-dal-rs/crates/primebrick-dal-pg", version = "=3.0.0" }
 
 # RS-W10 admissions (plan §8.3 register — candidate pre-approved, per-real-consumption):
 # async-nats the NATS shell — live probe GREEN 2026-12-19 on the real stack
