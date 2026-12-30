@@ -70,16 +70,22 @@ impl GracefulShutdown {
     /// with the given code — the reference's exit-code propagation verbatim
     /// (SIGTERM-driven shutdown exits 143 in the measured contract).
     pub async fn shutdown(&self, exit_code: i32) -> ! {
-        let _ = &self.service_name;
+        // reference mirror (graceful-shutdown.ts:75): the chain is operator-visible
+        // evidence — "shutting down" is the log line the end-user measurement
+        // reads; a silent chain is indistinguishable from a missing one.
+        println!("[{}] shutting down — cleanup chain starting", self.service_name);
         let cleanups: Vec<CleanupFn> = {
             match self.cleanups.lock() {
                 Ok(mut guard) => guard.drain(..).collect(),
                 Err(_) => Vec::new(),
             }
         };
-        for cleanup in cleanups {
+        let total = cleanups.len();
+        for (idx, cleanup) in cleanups.into_iter().enumerate() {
             cleanup().await;
+            println!("[{}] shutdown cleanup {}/{} done", self.service_name, idx + 1, total);
         }
+        println!("[{}] shutdown complete — exiting {exit_code}", self.service_name);
         std::process::exit(exit_code)
     }
 }
