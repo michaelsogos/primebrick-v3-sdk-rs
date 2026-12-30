@@ -134,8 +134,8 @@ pub async fn verify_api_key(
 
     if record_bool(&record, "is_system") {
         let mut user = OrderedObject::new();
-        user.insert("id", Value::string("system"));
-        user.insert("idp_code", Value::string(format!("apikey:{uuid}")));
+        user.insert("id", Value::string(format!("machine:{uuid}")));
+        user.insert("idp_code", Value::string(format!("machine:{uuid}")));
         user.insert("email", Value::Null);
         user.insert("name", Value::string(name));
         user.insert("roles", Value::Array(vec![]));
@@ -154,8 +154,8 @@ pub async fn verify_api_key(
         .map(|slice| slice.to_vec())
         .unwrap_or_default();
     let mut user = OrderedObject::new();
-    user.insert("id", Value::string(format!("apikey:{uuid}")));
-    user.insert("idp_code", Value::string(format!("apikey:{uuid}")));
+    user.insert("id", Value::string(format!("machine:{uuid}")));
+    user.insert("idp_code", Value::string(format!("machine:{uuid}")));
     user.insert("email", Value::Null);
     user.insert("name", Value::string(name));
     user.insert("roles", Value::Array(vec![]));
