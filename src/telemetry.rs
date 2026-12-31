@@ -269,6 +269,26 @@ impl PlatformSpan {
     }
 }
 
+/// Extract the parent context from inbound transport metadata — mirror of
+/// the reference `extractTraceContext` (otel.ts:550-557): extraction layers
+/// over the current context, exactly like `context.active()` there. The
+/// carrier keys are the lowercase header names the transport edge
+/// normalizes — the W3C header names are lowercase by specification.
+pub fn extract_context(
+    headers: &std::collections::HashMap<String, String>,
+) -> opentelemetry::Context {
+    struct MapExtractor<'a>(&'a std::collections::HashMap<String, String>);
+    impl opentelemetry::propagation::Extractor for MapExtractor<'_> {
+        fn get(&self, key: &str) -> Option<&str> {
+            self.0.get(key).map(|v| v.as_str())
+        }
+        fn keys(&self) -> Vec<&str> {
+            self.0.keys().map(|k| k.as_str()).collect()
+        }
+    }
+    composite_propagator().extract(&MapExtractor(headers))
+}
+
 /// Start a platform span — THE emission seam of the closed pipeline.
 /// Re-resolves the current pipeline on every call (the hot-swap truth);
 /// when telemetry is disabled the guard is a zero-cost Nop and the
@@ -279,6 +299,18 @@ pub fn start_platform_span(
     kind: SpanKind,
     attributes: Vec<KeyValue>,
 ) -> PlatformSpan {
+    start_platform_span_with_parent(name, kind, attributes, &opentelemetry::Context::current())
+}
+
+/// Start a platform span with an explicit parent context — the SERVER
+/// span seam: the parent arrives over the wire through extraction, never
+/// from the ambient current context.
+pub fn start_platform_span_with_parent(
+    name: String,
+    kind: SpanKind,
+    attributes: Vec<KeyValue>,
+    parent: &opentelemetry::Context,
+) -> PlatformSpan {
     use opentelemetry::trace::Tracer as _;
     let current = plane().read().expect("telemetry plane read lock").clone();
     match current {
@@ -287,8 +319,8 @@ pub fn start_platform_span(
             let builder = opentelemetry::trace::SpanBuilder::from_name(name)
                 .with_kind(kind)
                 .with_attributes(attributes);
-            let span = tracer.build_with_context(builder, &opentelemetry::Context::current());
-            PlatformSpan::Live(opentelemetry::Context::current_with_span(span))
+            let span = tracer.build_with_context(builder, parent);
+            PlatformSpan::Live(parent.clone().with_span(span))
         }
         None => PlatformSpan::Nop,
     }
