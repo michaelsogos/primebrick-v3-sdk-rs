@@ -151,6 +151,8 @@ fn consumer_span_closes_the_circle() {
                 sampler: None,
                 sampler_arg: None,
             },
+            "specbrick",
+            "0.0.0",
         );
 
         // ONE real provider shared by both sides — seal and open derive

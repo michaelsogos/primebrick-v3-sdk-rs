@@ -123,7 +123,11 @@ fn build_sampler(cfg: &TelemetryConfig) -> NoiseSuppressingSampler {
     }
 }
 
-fn build_pipeline(cfg: &TelemetryConfig) -> Option<Pipeline> {
+fn build_pipeline(
+    cfg: &TelemetryConfig,
+    service_name: &str,
+    service_version: &str,
+) -> Option<Pipeline> {
     use opentelemetry_otlp::{WithExportConfig as _, WithHttpConfig as _};
     if !cfg.enabled {
         return None;
@@ -153,9 +157,32 @@ fn build_pipeline(cfg: &TelemetryConfig) -> Option<Pipeline> {
     // runtime the brick already owns — configure must therefore happen
     // inside the service runtime, which the brick boot always is.
     let batch = BatchSpanProcessor::builder(exporter, runtime::Tokio).build();
+    // the resource identity of the reference contract (otel.ts:216-221) —
+    // the semconv quadruple that makes replicas distinguishable downstream:
+    // the collector backend groups and names every span by THESE attributes,
+    // never by per-span decoration. Instance id is the platform identity
+    // (instance-identity, same source the instance-pin architecture routes
+    // on); host.name rides the container/host env exactly like the reference.
+    let resource = opentelemetry_sdk::Resource::builder()
+        .with_attributes([
+            KeyValue::new("service.name", service_name.to_string()),
+            KeyValue::new("service.version", service_version.to_string()),
+            KeyValue::new(
+                "service.instance.id",
+                crate::instance_identity::get_instance_id().to_string(),
+            ),
+            KeyValue::new(
+                "host.name",
+                std::env::var("HOSTNAME")
+                    .or_else(|_| std::env::var("COMPUTERNAME"))
+                    .unwrap_or_default(),
+            ),
+        ])
+        .build();
     let provider = SdkTracerProvider::builder()
         .with_span_processor(batch)
         .with_sampler(build_sampler(cfg))
+        .with_resource(resource)
         .build();
     Some(Pipeline { provider })
 }
@@ -164,8 +191,8 @@ fn build_pipeline(cfg: &TelemetryConfig) -> Option<Pipeline> {
 /// shut down AFTER the swap completes, outside the write lock: spans
 /// in-flight on the old pipeline still end there (correct OTel semantics,
 /// otel.ts:96-98), and no emission ever blocks on the teardown.
-pub fn configure_telemetry(cfg: TelemetryConfig) {
-    let next = build_pipeline(&cfg).map(Arc::new);
+pub fn configure_telemetry(cfg: TelemetryConfig, service_name: &str, service_version: &str) {
+    let next = build_pipeline(&cfg, service_name, service_version).map(Arc::new);
     let retired = {
         let mut guard = plane().write().expect("telemetry plane write lock");
         std::mem::replace(&mut *guard, next)

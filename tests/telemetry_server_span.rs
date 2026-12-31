@@ -211,6 +211,8 @@ fn server_span_continues_the_chain() {
                 sampler: None,
                 sampler_arg: None,
             },
+            "specbrick",
+            "0.0.0",
         );
 
         boot_client_once();

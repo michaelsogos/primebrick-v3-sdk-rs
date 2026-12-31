@@ -200,6 +200,32 @@ pub fn config_version_of(config: &Value) -> Option<f64> {
 
 /// The telemetry log_level extraction — `telemetry` is the nested block the
 /// BE assembles from the config rows (never a top-level key).
+/// Parse the telemetry block of the shared config — mirror of the
+/// reference applyTelemetry shape (create-microservice.ts:639-652): the
+/// block is the nested `telemetry` object; absent keys fall to the
+/// disabled defaults exactly like the reference's `t?.enabled ?? false`.
+/// The capture keys are NOT here — payload capture is the security
+/// lane's journal surface, a later slice.
+pub fn telemetry_block(config: &Value) -> crate::telemetry::TelemetryConfig {
+    let block = config
+        .as_object()
+        .and_then(|o| o.get("telemetry"))
+        .and_then(|t| t.as_object());
+    let get = |key: &str| block.and_then(|b| b.get(key));
+    let str_of = |v: Option<&Value>| v.and_then(|v| v.as_str()).map(|s| s.to_string());
+    crate::telemetry::TelemetryConfig {
+        enabled: get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        otlp_endpoint: str_of(get("otlp_endpoint")),
+        otlp_headers: get("otlp_headers").and_then(|v| v.as_object()).map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.to_string(), s.to_string())))
+                .collect()
+        }),
+        sampler: str_of(get("sampler")),
+        sampler_arg: get("sampler_arg").and_then(|v| v.as_number()),
+    }
+}
+
 pub fn telemetry_log_level(config: &Value) -> Option<String> {
     config
         .as_object()

@@ -164,6 +164,8 @@ fn producer_span_rides_the_wire() {
                 sampler: None,
                 sampler_arg: None,
             },
+            "specbrick",
+            "0.0.0",
         );
 
         // the live governed broker — never a mock: the wire bytes are the

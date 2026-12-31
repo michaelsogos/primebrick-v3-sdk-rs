@@ -219,6 +219,8 @@ fn telemetry_plane_end_to_end() {
                 sampler: None,
                 sampler_arg: None,
             },
+            "specbrick",
+            "0.0.0",
         );
 
         // the end-user action: one internal hop, exactly what a brick does
@@ -310,6 +312,8 @@ fn telemetry_plane_end_to_end() {
                 sampler: None,
                 sampler_arg: None,
             },
+            "specbrick",
+            "0.0.0",
         );
         internal_fetch("GET", &format!("{target_url}/hello"), &[], None)
             .await
@@ -333,6 +337,8 @@ fn telemetry_plane_end_to_end() {
                 sampler: None,
                 sampler_arg: None,
             },
+            "specbrick",
+            "0.0.0",
         );
         let upstream_fail = internal_fetch("GET", &format!("{target_url}/fail"), &[], None)
             .await
