@@ -60,6 +60,42 @@ pub struct CacheEntityFacts {
     pub cache_key_property: Option<String>,
 }
 
+impl CacheEntityFacts {
+    /// RS-H6 item 3 — the zero-wiring derivation: the facts build from the
+    /// macro meta, never hand-assembled by the composition. `None` means the
+    /// entity carries no cache facet — it is simply absent from the plane.
+    /// The bare `cached` flag (the reference `@Cached()` form) maps to
+    /// `ttl_ms: None` — cached without expiry, immutable data only.
+    /// The cache-key property resolves to the single `#[cache_key]` column
+    /// SQL name — the row-level lookup reads result rows, whose keys are
+    /// the wire names.
+    pub fn from_entity_meta(entity: &primebrick_dal_pg::meta::EntityMeta) -> Option<Self> {
+        let cache = entity.cache?;
+        Some(Self {
+            entity_name: entity.entity_class.to_string(),
+            ttl_ms: cache.ttl_ms.map(u64::from),
+            cache_key_property: entity
+                .columns
+                .iter()
+                .find(|c| c.cache_key)
+                .map(|c| c.name.to_string()),
+        })
+    }
+}
+
+/// The composition helper — one call wires the plane from the brick's
+/// registered entities: entities without the cache facet are absent,
+/// entities with it derive their facts from the macro meta. Keyed by table
+/// name, exactly like the plane lookup (`facts.get(&meta.table)`).
+pub fn collect_cache_facts(
+    entities: &[&primebrick_dal_pg::meta::EntityMeta],
+) -> std::collections::HashMap<String, CacheEntityFacts> {
+    entities
+        .iter()
+        .filter_map(|e| CacheEntityFacts::from_entity_meta(e).map(|f| (e.table.to_string(), f)))
+        .collect()
+}
+
 /// Mirror of CacheKeyBuilder.forEntity — `dal:{table}:` where table is the
 /// snake_case DB table name. In the reference the table name travels via
 /// Reflect metadata written by the DAL's @Entity decorator; in rust the
