@@ -38,6 +38,7 @@ pub mod service_routes;
 pub mod session_context;
 pub mod shared_config;
 pub mod sse_writer;
+pub mod telemetry;
 pub mod traffic;
 
 #[cfg(test)]

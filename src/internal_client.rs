@@ -174,6 +174,24 @@ pub async fn internal_fetch(
     .map_err(|e| fetch_error(format!("internal_fetch: signing refused — {}", e.message)))?;
     headers.extend(signed);
 
+    // the telemetry seam — the CLIENT span of the reference contract
+    // (internal-client.ts:114-121): name `METHOD /path`, kind CLIENT, the
+    // four attributes. Trace context is transport metadata, NEVER signed
+    // payload — the injection happens here, AFTER the signing.
+    let path_only = parsed.path().to_string();
+    let host = parsed.host().unwrap_or_default().to_string();
+    let span = crate::telemetry::start_platform_span(
+        format!("{method_upper} {path_only}"),
+        opentelemetry::trace::SpanKind::Client,
+        vec![
+            opentelemetry::KeyValue::new("http.request.method", method_upper.clone()),
+            opentelemetry::KeyValue::new("url.full", url.to_string()),
+            opentelemetry::KeyValue::new("server.address", host),
+            opentelemetry::KeyValue::new("url.path", path_only),
+        ],
+    );
+    span.inject(|name, value| headers.push((name, value)));
+
     let mut builder = hyper::Request::builder()
         .method(method_upper.as_str())
         .uri(parsed);
@@ -184,17 +202,34 @@ pub async fn internal_fetch(
         .body(Full::new(Bytes::copy_from_slice(body.unwrap_or(&[]))))
         .map_err(|e| fetch_error(format!("internal_fetch: request build: {e}")))?;
 
-    let response = shared_client().request(request).await.map_err(|e| {
-        fetch_error(format!(
-            "internal_fetch: transport failure toward {url}: {e}"
-        ))
-    })?;
+    let response = match shared_client().request(request).await {
+        Ok(r) => r,
+        Err(e) => {
+            span.set_error("transport failure");
+            span.end();
+            return Err(fetch_error(format!(
+                "internal_fetch: transport failure toward {url}: {e}"
+            )));
+        }
+    };
     let status = response.status().as_u16();
-    let collected = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| fetch_error(format!("internal_fetch: response body read: {e}")))?;
+    // the reference status contract (internal-client.ts:136-137): the
+    // response code rides as an attribute always; >= 500 marks ERROR.
+    span.set_attribute("http.response.status_code", status as i64);
+    if status >= 500 {
+        span.set_error("response status >= 500");
+    }
+    let collected = match response.into_body().collect().await {
+        Ok(c) => c,
+        Err(e) => {
+            span.set_error("response body read failure");
+            span.end();
+            return Err(fetch_error(format!(
+                "internal_fetch: response body read: {e}"
+            )));
+        }
+    };
+    span.end();
     Ok(InternalResponse {
         status,
         body: collected.to_bytes().to_vec(),
