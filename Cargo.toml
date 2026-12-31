@@ -16,7 +16,10 @@ description = "microservice shell of the Primebrick fabric — boot, HTTP, NATS,
 # rust-microservices.md RS-W56). Zero new admissions, zero version drift.
 primebrick-core = { path = "../primebrick-v3-core-rs", version = "=3.0.2" }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
-tokio = { version = "=1.54.2", features = ["rt", "time"] }
+tokio = { version = "=1.54.2", features = ["rt", "time", "macros", "net"] }
+# RS-H6 — the fake-avalon in-process server for the internal-client proofs:
+# SAME axum pin already ratified in dependency scope. Zero new weight.
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "query"] }
 
 [dependencies]
 primebrick-core = { path = "../primebrick-v3-core-rs", version = "=3.0.2" }
@@ -44,6 +47,20 @@ tokio = { version = "=1.54.2", features = ["rt", "time", "net", "sync", "signal"
 # (RS-W42) is the first sdk-rs consumer naming the connection type directly
 # (executor write methods take &Client concretely). Zero new transitive weight.
 tokio-postgres = "=0.7.19"
+
+# RS-H6 admission (plan §8.3 register — user-ratified 2026-12-30, hyper over
+# reqwest/hand-written): hyper + hyper-util as DIRECT deps for the outbound
+# internal_fetch client. ZERO new transitive weight measured: hyper 1.13.1 and
+# hyper-util 0.1.22 are already locked as axum's own passengers — the feature
+# flags only compile more of the same two crates (client-legacy, http1). The
+# alternative (reqwest) would have admitted ~40 new transitive crates the
+# fabric-internal traffic never uses.
+hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+# bytes + http-body-util — the body plumbing the client names directly. Both
+# already locked as hyper/axum passengers: zero new transitive weight.
+bytes = "=1.12.2"
+http-body-util = "=0.1.5"
 
 # RS-W16 admission (plan §8.3 register — candidate probe-verified, approval
 # contextual to this slice): axum the HTTP shell CHIUSA — brick authors never

@@ -223,6 +223,26 @@ where
     // outbound signing both draw from it. Measured missing before this wave.
     crate::http_signing::set_message_key_source(provider.clone());
 
+    // Internal HTTP client identity (RS-H6 item 6 — the reference wires
+    // configureInternalClient at boot exactly here): the User-Agent stamp is
+    // observability identity, never consulted for trust — trust is the HMAC
+    // proof-of-possession the signing chain applies per call. From this
+    // point, internal_fetch and the avalon file client are live for the
+    // brick author.
+    {
+        let ua_service = service_name.clone();
+        let ua_version = options.service_version.clone();
+        crate::internal_client::configure_internal_client(
+            &service_name,
+            std::sync::Arc::new(move || {
+                vec![(
+                    "user-agent".to_string(),
+                    format!("primebrick-{ua_service}/{ua_version} ({ua_service}) Rust"),
+                )]
+            }),
+        );
+    }
+
     // 3. module configuration — the config table read rides the scripted port.
     let mut loader = ConfigLoader::new(options.config_repo);
     loader

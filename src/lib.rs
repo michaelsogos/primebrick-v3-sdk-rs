@@ -5,6 +5,7 @@
 
 pub mod api_key;
 pub mod auth_gateway;
+pub mod avalon_file_client;
 pub mod cache;
 pub mod config_loader;
 pub mod config_plane;
@@ -20,6 +21,7 @@ pub mod http_server;
 pub mod http_signing;
 pub mod inspect_format;
 pub mod instance_identity;
+pub mod internal_client;
 pub mod kms_mesh;
 pub mod logger;
 pub mod message_key_provider;
