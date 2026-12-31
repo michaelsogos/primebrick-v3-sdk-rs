@@ -1471,7 +1471,7 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "primebrick-core"
-version = "3.0.2"
+version = "3.1.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -1486,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "primebrick-dal-macros"
-version = "3.0.2"
+version = "3.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "primebrick-dal-pg"
-version = "3.0.2"
+version = "3.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1514,14 +1514,14 @@ dependencies = [
 
 [[package]]
 name = "primebrick-decimal"
-version = "3.0.2"
+version = "3.1.0"
 dependencies = [
  "num-bigint",
 ]
 
 [[package]]
 name = "primebrick-sdk"
-version = "3.0.2"
+version = "3.1.0"
 dependencies = [
  "aes-gcm",
  "async-nats",
