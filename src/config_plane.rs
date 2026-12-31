@@ -21,7 +21,7 @@ use primebrick_core::Value;
 use crate::message_key_provider::MessageKeyProvider;
 use crate::shared_config::{
     config_version_of, fetch_shared_config, get_shared_config, set_shared_config,
-    subscribe_config_changed, telemetry_log_level,
+    subscribe_config_changed, telemetry_block, telemetry_log_level,
 };
 
 /// Convergence state — the reference closure variables as shared rust state:
@@ -34,10 +34,23 @@ struct RefreshState {
 
 /// One refresh cycle — re-fetch and apply. False on fetch failure: the last
 /// known-good snapshot stays untouched (tri-state doctrine).
-async fn refresh_config_planes(nc: &async_nats::Client, kp: &MessageKeyProvider) -> bool {
+async fn refresh_config_planes(
+    nc: &async_nats::Client,
+    kp: &MessageKeyProvider,
+    service_name: &str,
+    service_version: &str,
+) -> bool {
     match fetch_shared_config(nc, kp).await {
         Some(cfg) => {
             set_shared_config(&cfg);
+            // the reference applyTelemetry ordering (create-microservice.ts
+            // 639-656): the trace pipeline hot-swaps FIRST — absent keys mean
+            // disabled, never "keep the old config" — then the log level.
+            crate::telemetry::configure_telemetry(
+                telemetry_block(&cfg),
+                service_name,
+                service_version,
+            );
             // The level applies live, only when the row exists — a removal
             // never resets the floor silently (pilot-scope simplification of
             // the reference setLogOptions semantics, ledgered).
@@ -58,6 +71,8 @@ async fn on_config_changed(
     nc: &async_nats::Client,
     kp: &MessageKeyProvider,
     state: Arc<Mutex<RefreshState>>,
+    service_name: &str,
+    service_version: &str,
 ) {
     let advertised = config_version_of(&payload);
     {
@@ -82,7 +97,7 @@ async fn on_config_changed(
                 target = Some(target.map_or(ov, |t: f64| t.max(ov)));
             }
         }
-        if !refresh_config_planes(nc, kp).await {
+        if !refresh_config_planes(nc, kp, service_name, service_version).await {
             crate::logger::warn("failed to apply config.changed");
         }
         let now = get_shared_config().ok().and_then(|c| config_version_of(&c));
@@ -121,13 +136,15 @@ fn spawn_config_reconcile(
     nc: async_nats::Client,
     kp: Arc<MessageKeyProvider>,
     boot_degraded: bool,
+    service_name: String,
+    service_version: String,
 ) {
     tokio::spawn(async move {
         let mut degraded = boot_degraded;
         loop {
             let wait = if degraded { 30 } else { 300 };
             tokio::time::sleep(Duration::from_secs(wait)).await;
-            let ok = refresh_config_planes(&nc, &kp).await;
+            let ok = refresh_config_planes(&nc, &kp, &service_name, &service_version).await;
             degraded = !ok;
         }
     });
@@ -181,6 +198,12 @@ pub async fn wire_config_plane(
             keys.join(", ")
         }
     ));
+    // the boot application of the reference (create-microservice.ts:923 —
+    // applyTelemetry on the freshEffective snapshot): the boot fetch does NOT
+    // ride refresh_config_planes, so the pipeline swap must happen here too —
+    // measured gap: without this line the boot NEVER lights telemetry even
+    // when the config row carries it.
+    crate::telemetry::configure_telemetry(telemetry_block(&shared), service_name, service_version);
     if let Some(level) = telemetry_log_level(&shared) {
         crate::logger::set_log_level(&level);
     }
@@ -194,12 +217,18 @@ pub async fn wire_config_plane(
     let nc_clone = nc.clone();
     let kp_clone = Arc::clone(&provider);
     let state_clone = Arc::clone(&state);
+    // owned copies — the subscription closure is 'static by construction,
+    // the borrowed boot parameters can never ride it.
+    let service_name_owned = service_name.to_string();
+    let service_version_owned = service_version.to_string();
     match subscribe_config_changed(nc, provider.clone(), move |payload: Value| {
         let nc = nc_clone.clone();
         let kp = Arc::clone(&kp_clone);
         let st = Arc::clone(&state_clone);
+        let service_name = service_name_owned.clone();
+        let service_version = service_version_owned.clone();
         async move {
-            on_config_changed(payload, &nc, &kp, st).await;
+            on_config_changed(payload, &nc, &kp, st, &service_name, &service_version).await;
         }
     })
     .await
@@ -213,5 +242,11 @@ pub async fn wire_config_plane(
         Err(e) => crate::logger::warn(&format!("config.changed subscribe failed: {e}")),
     }
 
-    spawn_config_reconcile(nc.clone(), provider, boot_degraded);
+    spawn_config_reconcile(
+        nc.clone(),
+        provider,
+        boot_degraded,
+        service_name.to_string(),
+        service_version.to_string(),
+    );
 }

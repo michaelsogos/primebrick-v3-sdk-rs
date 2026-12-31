@@ -80,7 +80,7 @@ pub async fn subscribe_config_changed<H, F, P>(
     handler: H,
 ) -> Result<ConfigChangedSubscription, String>
 where
-    H: Fn(Value) -> F + Send + 'static,
+    H: Fn(Value) -> F + Send + Sync + 'static,
     F: std::future::Future<Output = ()> + Send + 'static,
     P: MessageKeyWindow + Send + Sync + 'static,
 {
@@ -90,18 +90,49 @@ where
         .map_err(|e| format!("subscribe {CONFIG_CHANGED_SUBJECT}: {e}"))?;
     let task = tokio::spawn(async move {
         while let Some(msg) = sub.next().await {
-            let payload = match decode_inbound_message(&key_provider, &msg.payload) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("config.changed frame rejected: {e}");
-                    continue;
+            // the CONSUMER span of the reference contract
+            // (nats-client.ts:431): parent extracted from the wire
+            // headers — the config broadcast joins the publisher's trace.
+            let carrier = crate::service_registrar::nats_headers_carrier(msg.headers.as_ref());
+            let parent_cx = crate::telemetry::extract_context(&carrier);
+            let span = crate::telemetry::start_platform_span_with_parent(
+                format!("nats.consume {}", msg.subject),
+                opentelemetry::trace::SpanKind::Consumer,
+                vec![
+                    opentelemetry::KeyValue::new("messaging.system", "nats"),
+                    opentelemetry::KeyValue::new(
+                        "messaging.destination.name",
+                        msg.subject.to_string(),
+                    ),
+                ],
+                &parent_cx,
+            );
+            let process = async {
+                let payload = match decode_inbound_message(&key_provider, &msg.payload) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("config.changed frame rejected: {e}");
+                        return Err(e);
+                    }
+                };
+                if payload.as_object().is_some() {
+                    handler(payload).await;
+                } else {
+                    handler(Value::object([])).await;
                 }
+                Ok(())
             };
-            if payload.as_object().is_some() {
-                handler(payload).await;
-            } else {
-                handler(Value::object([])).await;
+            let outcome = match &span {
+                crate::telemetry::PlatformSpan::Live(cx) => {
+                    use opentelemetry::context::FutureExt as _;
+                    process.with_context(cx.clone()).await
+                }
+                crate::telemetry::PlatformSpan::Nop => process.await,
+            };
+            if let Err(e) = &outcome {
+                span.set_error(e);
             }
+            span.end();
         }
     });
     Ok(ConfigChangedSubscription { task })
@@ -169,6 +200,32 @@ pub fn config_version_of(config: &Value) -> Option<f64> {
 
 /// The telemetry log_level extraction — `telemetry` is the nested block the
 /// BE assembles from the config rows (never a top-level key).
+/// Parse the telemetry block of the shared config — mirror of the
+/// reference applyTelemetry shape (create-microservice.ts:639-652): the
+/// block is the nested `telemetry` object; absent keys fall to the
+/// disabled defaults exactly like the reference's `t?.enabled ?? false`.
+/// The capture keys are NOT here — payload capture is the security
+/// lane's journal surface, a later slice.
+pub fn telemetry_block(config: &Value) -> crate::telemetry::TelemetryConfig {
+    let block = config
+        .as_object()
+        .and_then(|o| o.get("telemetry"))
+        .and_then(|t| t.as_object());
+    let get = |key: &str| block.and_then(|b| b.get(key));
+    let str_of = |v: Option<&Value>| v.and_then(|v| v.as_str()).map(|s| s.to_string());
+    crate::telemetry::TelemetryConfig {
+        enabled: get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        otlp_endpoint: str_of(get("otlp_endpoint")),
+        otlp_headers: get("otlp_headers").and_then(|v| v.as_object()).map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.to_string(), s.to_string())))
+                .collect()
+        }),
+        sampler: str_of(get("sampler")),
+        sampler_arg: get("sampler_arg").and_then(|v| v.as_number()),
+    }
+}
+
 pub fn telemetry_log_level(config: &Value) -> Option<String> {
     config
         .as_object()

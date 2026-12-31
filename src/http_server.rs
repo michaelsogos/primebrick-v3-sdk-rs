@@ -263,10 +263,73 @@ fn now_ms() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The behavioral seam — the SERVER span of the reference contract
+/// (http-server.ts:109-121) wraps the whole pipeline here, the one place
+/// every inbound request crosses regardless of transport. The parent is
+/// extracted from the inbound headers: the distributed chain continues
+/// across the wire boundary, never restarts.
+pub async fn handle_request(config: &ServerConfig, req: &mut HttpRequest, res: &mut HttpResponse) {
+    use opentelemetry::context::FutureExt as _;
+
+    let parent_cx = crate::telemetry::extract_context(&req.headers);
+    // the reference attribute forms (http-server.ts:114-120): the query
+    // carries url.search semantics — leading question mark, absent when
+    // empty.
+    let query = req.target.split_once('?').and_then(|(_, q)| {
+        if q.is_empty() {
+            None
+        } else {
+            Some(format!("?{q}"))
+        }
+    });
+    let mut attributes = vec![
+        opentelemetry::KeyValue::new("http.request.method", req.method.clone()),
+        opentelemetry::KeyValue::new("url.path", req.path.clone()),
+        opentelemetry::KeyValue::new("service.name", config.service_name.clone()),
+    ];
+    if let Some(q) = query {
+        attributes.push(opentelemetry::KeyValue::new("url.query", q));
+    }
+    let span = crate::telemetry::start_platform_span_with_parent(
+        format!("{} {}", req.method, req.path),
+        opentelemetry::trace::SpanKind::Server,
+        attributes,
+        &parent_cx,
+    );
+
+    // the pipeline runs INSIDE the span context — the rust mirror of the
+    // reference's context.with wrapping (http-server.ts:163): every
+    // downstream emission parents here automatically, invisible to the
+    // route handlers.
+    match &span {
+        crate::telemetry::PlatformSpan::Live(cx) => {
+            handle_request_inner(config, req, res)
+                .with_context(cx.clone())
+                .await;
+        }
+        crate::telemetry::PlatformSpan::Nop => {
+            handle_request_inner(config, req, res).await;
+        }
+    }
+
+    // the reference finish listener (http-server.ts:153-157): the status
+    // code rides as an attribute always, >= 500 marks ERROR.
+    let status = res.status.unwrap_or(500);
+    span.set_attribute("http.response.status_code", status as i64);
+    if status >= 500 {
+        span.set_error("response status >= 500");
+    }
+    span.end();
+}
+
 /// The behavioral core — pure pipeline, zero transport. Transport shells
 /// (axum today) feed it method/target/headers/body and flush the buffered
 /// response. Never the reverse.
-pub async fn handle_request(config: &ServerConfig, req: &mut HttpRequest, res: &mut HttpResponse) {
+async fn handle_request_inner(
+    config: &ServerConfig,
+    req: &mut HttpRequest,
+    res: &mut HttpResponse,
+) {
     // Health endpoint — public BY CONSTRUCTION, before every gate.
     if req.path == "/health" && req.method == "GET" {
         if let Some(health) = &config.health_check {

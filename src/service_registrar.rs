@@ -25,7 +25,7 @@ use primebrick_core::{
 };
 
 use crate::instance_identity::get_instance_id;
-use crate::message_key_provider::MessageKeyWindow;
+use crate::message_key_provider::{MessageKeyProvider, MessageKeyWindow};
 
 pub const SERVICE_SUBJECT_REGISTER: &str = "service.register";
 pub const SERVICE_SUBJECT_HEARTBEAT: &str = "service.heartbeat";
@@ -159,9 +159,120 @@ pub async fn publish_ephemeral_lossy(
     payload: &Value,
 ) -> Result<(), String> {
     let outbound = encode_outbound_message(key_provider, payload)?;
-    nc.publish(subject.to_string(), outbound.into())
+    // the PRODUCER span of the reference contract (nats-client.ts:350) —
+    // same messaging-semconv shape as the durable path. Presence frames
+    // land on service.heartbeat — the noise-suppressing sampler kills the
+    // family AT THE SOURCE by exact name, and the parent-based inner
+    // sampler propagates the unsampled decision through the injected
+    // traceparent: the whole heartbeat cascade dies at zero export cost.
+    let span = crate::telemetry::start_platform_span(
+        format!("nats.publish {subject}"),
+        opentelemetry::trace::SpanKind::Producer,
+        vec![
+            opentelemetry::KeyValue::new("messaging.system", "nats"),
+            opentelemetry::KeyValue::new("messaging.destination.name", subject.to_string()),
+        ],
+    );
+    let mut hdrs = async_nats::HeaderMap::new();
+    span.inject(|name, value| {
+        hdrs.insert(name, value);
+    });
+    let result = nc
+        .publish_with_headers(subject.to_string(), hdrs, outbound.into())
         .await
-        .map_err(|e| format!("publish on {subject}: {e}"))
+        .map_err(|e| format!("publish on {subject}: {e}"));
+    if let Err(e) = &result {
+        span.set_error(e);
+    }
+    span.end();
+    result
+}
+
+/// Adapt the NATS transport metadata into the plane's carrier shape — the
+/// conversion belongs to the transport seam, never to the plane (the
+/// plane never knows async-nats exists). Keys normalize lowercase: the
+/// W3C propagation names are lowercase by specification.
+pub(crate) fn nats_headers_carrier(
+    headers: Option<&async_nats::HeaderMap>,
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if let Some(h) = headers {
+        for (name, values) in h.iter() {
+            if let Some(first) = values.first() {
+                map.insert(name.to_string().to_lowercase(), first.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// The vault-rotation-hint consumer — extracted from the boot inline
+/// block so the seam is callable in measurement: metadata-only broadcast
+/// on the dedicated subject; the correct consumer reaction is a
+/// direct-DAL re-read. The task lives for the process; the caller owns
+/// the handle.
+pub async fn wire_vault_rotation_hints(
+    nc: &async_nats::Client,
+    provider: Arc<MessageKeyProvider>,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let mut sub = nc
+        .subscribe("secret_vault.rotated")
+        .await
+        .map_err(|e| format!("vault-hint subscribe: {e}"))?;
+    Ok(tokio::spawn(async move {
+        use futures_util::StreamExt as _;
+        while let Some(msg) = sub.next().await {
+            // the CONSUMER span of the reference contract
+            // (nats-client.ts:431): the parent extracted from the wire
+            // headers — the chain crosses the queue hop and the operator
+            // sees producer → consumer as one cascade, never fragments.
+            let carrier = nats_headers_carrier(msg.headers.as_ref());
+            let parent_cx = crate::telemetry::extract_context(&carrier);
+            let span = crate::telemetry::start_platform_span_with_parent(
+                format!("nats.consume {}", msg.subject),
+                opentelemetry::trace::SpanKind::Consumer,
+                vec![
+                    opentelemetry::KeyValue::new("messaging.system", "nats"),
+                    opentelemetry::KeyValue::new(
+                        "messaging.destination.name",
+                        msg.subject.to_string(),
+                    ),
+                ],
+                &parent_cx,
+            );
+            let process = async {
+                let hint = match decode_inbound_message(&provider, &msg.payload) {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                };
+                let Some(obj) = hint.as_object() else {
+                    return Ok(());
+                };
+                let scope = obj.get("scope").and_then(|v| v.as_str());
+                let name = obj.get("name").and_then(|v| v.as_str());
+                if scope == Some("global") && name == Some("service_message_key_material") {
+                    provider.refresh().await;
+                }
+                Ok(())
+            };
+            // the processing runs INSIDE the span context — the mirror of
+            // the reference's context.with: anything the reaction emits
+            // downstream parents here automatically.
+            let outcome = match &span {
+                crate::telemetry::PlatformSpan::Live(cx) => {
+                    use opentelemetry::context::FutureExt as _;
+                    process.with_context(cx.clone()).await
+                }
+                crate::telemetry::PlatformSpan::Nop => process.await,
+            };
+            // the reference error contract: a rejected frame is an
+            // anomaly worth seeing — status ERROR, processing continues.
+            if let Err(e) = &outcome {
+                span.set_error(e);
+            }
+            span.end();
+        }
+    }))
 }
 
 /// The health check shape — the function owns the WHOLE verdict
