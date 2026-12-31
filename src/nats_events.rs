@@ -111,14 +111,39 @@ impl<'a> NatsEntityEventPort<'a> {
             "MESSAGE_KEY_PROVIDER_UNAVAILABLE: no current generation — cannot seal outbound message",
         )?;
         let sealed = seal_envelope(&key, generation, &Value::Object(stamped), &[]);
-        let ack = self
-            .js
-            .publish(subject.clone(), sealed.into())
-            .await
-            .map_err(|e| format!("jetstream publish on {subject}: {e}"))?
-            .await
-            .map_err(|e| format!("jetstream ack on {subject}: {e}"))?;
-        Ok(ack.sequence)
+        // the PRODUCER span of the reference contract (nats-client.ts:593) —
+        // the messaging-semconv shape of the durable async handoff. The
+        // injected traceparent is the span's OWN context: the consumer
+        // downstream becomes ITS child and the queue hop stays visible in
+        // the trace instead of collapsing onto the producer's parent.
+        let span = crate::telemetry::start_platform_span(
+            format!("nats.publish {subject}"),
+            opentelemetry::trace::SpanKind::Producer,
+            vec![
+                opentelemetry::KeyValue::new("messaging.system", "nats"),
+                opentelemetry::KeyValue::new("messaging.destination.name", subject.clone()),
+            ],
+        );
+        let mut hdrs = async_nats::HeaderMap::new();
+        span.inject(|name, value| {
+            hdrs.insert(name, value);
+        });
+        let result = async {
+            self.js
+                .publish_with_headers(subject.clone(), hdrs, sealed.into())
+                .await
+                .map_err(|e| format!("jetstream publish on {subject}: {e}"))?
+                .await
+                .map_err(|e| format!("jetstream ack on {subject}: {e}"))
+        }
+        .await;
+        // the reference error contract: status ERROR on failure, the error
+        // rethrown, the span ended in finally — single-end shape here.
+        if let Err(e) = &result {
+            span.set_error(e);
+        }
+        span.end();
+        Ok(result?.sequence)
     }
 }
 

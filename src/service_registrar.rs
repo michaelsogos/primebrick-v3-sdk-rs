@@ -159,9 +159,33 @@ pub async fn publish_ephemeral_lossy(
     payload: &Value,
 ) -> Result<(), String> {
     let outbound = encode_outbound_message(key_provider, payload)?;
-    nc.publish(subject.to_string(), outbound.into())
+    // the PRODUCER span of the reference contract (nats-client.ts:350) —
+    // same messaging-semconv shape as the durable path. Presence frames
+    // land on service.heartbeat — the noise-suppressing sampler kills the
+    // family AT THE SOURCE by exact name, and the parent-based inner
+    // sampler propagates the unsampled decision through the injected
+    // traceparent: the whole heartbeat cascade dies at zero export cost.
+    let span = crate::telemetry::start_platform_span(
+        format!("nats.publish {subject}"),
+        opentelemetry::trace::SpanKind::Producer,
+        vec![
+            opentelemetry::KeyValue::new("messaging.system", "nats"),
+            opentelemetry::KeyValue::new("messaging.destination.name", subject.to_string()),
+        ],
+    );
+    let mut hdrs = async_nats::HeaderMap::new();
+    span.inject(|name, value| {
+        hdrs.insert(name, value);
+    });
+    let result = nc
+        .publish_with_headers(subject.to_string(), hdrs, outbound.into())
         .await
-        .map_err(|e| format!("publish on {subject}: {e}"))
+        .map_err(|e| format!("publish on {subject}: {e}"));
+    if let Err(e) = &result {
+        span.set_error(e);
+    }
+    span.end();
+    result
 }
 
 /// The health check shape — the function owns the WHOLE verdict
