@@ -23,7 +23,7 @@ axum = { version = "=0.8.9", default-features = false, features = ["http1", "tok
 # RS-W74 — the OTLP protobuf decode of the recording-receiver proofs: the
 # SAME crate already locked transitively via opentelemetry-otlp at the SAME
 # exact pin, test-scope only. Zero new weight (RS-W56 precedent).
-opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["trace", "logs"] }
 prost = "=0.14.6"
 
 [dependencies]
@@ -135,6 +135,11 @@ redis = { version = "=1.8.5", default-features = false, features = ["tokio-comp"
 # OTLP would have cost ~1000 authored lines duplicating what upstream
 # maintains, on the most delicate machinery (async context propagation).
 # All three published 2026-10-09 — well past the 7-day rule.
+# RS-W75: the logs signal rides the SAME crates — features logs +
+# experimental_logs_batch_log_processor_with_async_runtime. Marginal weight
+# measured in-container on the real lane tree: lock 315 crates before, 315
+# after, diff empty — ZERO new crates (the whole weight — futures family,
+# opentelemetry-proto, hyper — entered with the traces plane in T1).
 opentelemetry = "=0.33.1"
-opentelemetry_sdk = { version = "=0.33.1", features = ["rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime"] }
-opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["http-proto", "hyper-client"] }
+opentelemetry_sdk = { version = "=0.33.1", features = ["rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime", "logs", "experimental_logs_batch_log_processor_with_async_runtime"] }
+opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["http-proto", "hyper-client", "logs"] }
