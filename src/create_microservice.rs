@@ -12,7 +12,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use futures_util::StreamExt;
 use primebrick_core::{OrderedObject, Value};
 
 use crate::config_loader::{ConfigLoader, ConfigRepositoryPort};
@@ -21,7 +20,7 @@ use crate::http_server::{HealthCheck, RouteHandler, ServerConfig, create_http_se
 use crate::message_key_provider::{MessageKeyMaterial, MessageKeyProvider};
 use crate::nats_events::MESSAGE_KEY_PART_A;
 use crate::secret_vault::{SecretVaultReader, SqlVaultPoolPort, message_key_material_ref};
-use crate::service_registrar::{ServiceRegistrar, decode_inbound_message};
+use crate::service_registrar::ServiceRegistrar;
 
 type BoxedUnitFn =
     Arc<dyn Fn() -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
@@ -281,26 +280,7 @@ where
     // 6b. vault rotation hints — metadata-only broadcast on the dedicated
     //     subject; the correct consumer reaction is a direct-DAL re-read.
     {
-        let mut sub = nc
-            .subscribe("secret_vault.rotated")
-            .await
-            .map_err(|e| format!("vault-hint subscribe: {e}"))?;
-        let provider = Arc::clone(&provider);
-        tokio::spawn(async move {
-            while let Some(msg) = sub.next().await {
-                let Ok(hint) = decode_inbound_message(&provider, &msg.payload) else {
-                    continue;
-                };
-                let Some(obj) = hint.as_object() else {
-                    continue;
-                };
-                let scope = obj.get("scope").and_then(|v| v.as_str());
-                let name = obj.get("name").and_then(|v| v.as_str());
-                if scope == Some("global") && name == Some("service_message_key_material") {
-                    provider.refresh().await;
-                }
-            }
-        });
+        crate::service_registrar::wire_vault_rotation_hints(&nc, Arc::clone(&provider)).await?;
         nc.flush().await.map_err(|e| format!("flush: {e}"))?;
     }
 

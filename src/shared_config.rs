@@ -80,7 +80,7 @@ pub async fn subscribe_config_changed<H, F, P>(
     handler: H,
 ) -> Result<ConfigChangedSubscription, String>
 where
-    H: Fn(Value) -> F + Send + 'static,
+    H: Fn(Value) -> F + Send + Sync + 'static,
     F: std::future::Future<Output = ()> + Send + 'static,
     P: MessageKeyWindow + Send + Sync + 'static,
 {
@@ -90,18 +90,49 @@ where
         .map_err(|e| format!("subscribe {CONFIG_CHANGED_SUBJECT}: {e}"))?;
     let task = tokio::spawn(async move {
         while let Some(msg) = sub.next().await {
-            let payload = match decode_inbound_message(&key_provider, &msg.payload) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("config.changed frame rejected: {e}");
-                    continue;
+            // the CONSUMER span of the reference contract
+            // (nats-client.ts:431): parent extracted from the wire
+            // headers — the config broadcast joins the publisher's trace.
+            let carrier = crate::service_registrar::nats_headers_carrier(msg.headers.as_ref());
+            let parent_cx = crate::telemetry::extract_context(&carrier);
+            let span = crate::telemetry::start_platform_span_with_parent(
+                format!("nats.consume {}", msg.subject),
+                opentelemetry::trace::SpanKind::Consumer,
+                vec![
+                    opentelemetry::KeyValue::new("messaging.system", "nats"),
+                    opentelemetry::KeyValue::new(
+                        "messaging.destination.name",
+                        msg.subject.to_string(),
+                    ),
+                ],
+                &parent_cx,
+            );
+            let process = async {
+                let payload = match decode_inbound_message(&key_provider, &msg.payload) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("config.changed frame rejected: {e}");
+                        return Err(e);
+                    }
+                };
+                if payload.as_object().is_some() {
+                    handler(payload).await;
+                } else {
+                    handler(Value::object([])).await;
                 }
+                Ok(())
             };
-            if payload.as_object().is_some() {
-                handler(payload).await;
-            } else {
-                handler(Value::object([])).await;
+            let outcome = match &span {
+                crate::telemetry::PlatformSpan::Live(cx) => {
+                    use opentelemetry::context::FutureExt as _;
+                    process.with_context(cx.clone()).await
+                }
+                crate::telemetry::PlatformSpan::Nop => process.await,
+            };
+            if let Err(e) = &outcome {
+                span.set_error(e);
             }
+            span.end();
         }
     });
     Ok(ConfigChangedSubscription { task })
