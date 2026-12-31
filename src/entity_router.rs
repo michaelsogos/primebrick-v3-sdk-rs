@@ -1300,125 +1300,47 @@ pub fn make_entity_router(
         });
     }
 
-    // export — the binary download surface. The handler validates file_type
-    // (400), filters secured columns per the fieldsecurity leaf (the piece
-    // 8.5 export guard), streams rows through the service, and composes the
-    // file through the entity_export pipeline — depositing raw bytes into the
-    // response channel, never the JSON envelope.
+    // export — TOMBSTONE (P8 document-generation architecture, ratificata
+    // 2026-12-27): the synchronous export stream is contract-dead. The GET
+    // answers a uniform 405 problem+json pointing at the async channel —
+    // the death of a contract must be stated, never leaked through routing
+    // internals (without the explicit registration the path would fall into
+    // `:uuid` and die as a misleading malformed-uuid 400). Mirror of the
+    // reference entity-router.ts:843-871. The engine modules survive
+    // compiled — the reference keeps entity-export.ts in dist exactly so.
     {
-        let svc = service.clone();
-        let entity = entity_name.clone();
-        let meta_for_export = cfg.meta.clone();
-        let export_decl = cfg.export.clone();
-        push!("export", "GET", &format!("{base}/export"), move |ctx| {
-            let svc = svc.clone();
-            let entity = entity.clone();
-            let meta_for_export = meta_for_export.clone();
-            let export_decl = export_decl.clone();
+        push!("export", "GET", &format!("{base}/export"), move |_ctx| {
             Box::pin(async move {
-                let parsed = parse_bracket_query(&ctx.query_pairs);
-                let file_type = parsed
-                    .as_object()
-                    .and_then(|o| o.get("file_type"))
-                    .and_then(Value::as_str);
-                if !matches!(file_type, Some("csv") | Some("xlsx") | Some("html")) {
-                    return Err(RouterError::Validation(ValidationError {
-                        message: "Query param 'file_type' must be csv|xlsx|html".to_string(),
-                        internal_code: "VALIDATION_ERROR".to_string(),
-                        extra: None,
-                    }));
-                }
-
-                // piece 8.5 export guard: secured columns the caller is not
-                // granted for are absent ENTIRELY — never a header, never a
-                // cell. The leaf is fieldsecurity.{entity}.{col}.export —
-                // DATA ACCESS in the export channel, orthogonal to .read.
-                let raw_perms: Vec<String> = ctx
-                    .user
-                    .as_ref()
-                    .and_then(|u| u.as_object())
-                    .and_then(|o| o.get("permissions"))
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .filter(|pp| pp != "*")
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let filtered_meta = match meta_for_export.as_object() {
-                    Some(meta_obj) => {
-                        let mut m = meta_obj.clone();
-                        if let Some(cols) = m.get("columns").and_then(Value::as_array) {
-                            let filtered: Vec<Value> = cols
-                                .iter()
-                                .filter(|c| {
-                                    let secured = c
-                                        .as_object()
-                                        .and_then(|o| o.get("secured"))
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false);
-                                    if !secured {
-                                        return true;
-                                    }
-                                    let key = c
-                                        .as_object()
-                                        .and_then(|o| o.get("key"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    crate::rbac::is_permission_granted(
-                                        &raw_perms,
-                                        &format!("fieldsecurity.{entity}.{key}.export"),
-                                    )
-                                })
-                                .cloned()
-                                .collect();
-                            m.insert("columns", Value::Array(filtered));
-                        }
-                        Value::Object(m)
-                    }
-                    None => meta_for_export.clone(),
-                };
-
-                // rows through the service stream — the same filter contract
-                // as list. The native mirror collapses the async iterable to
-                // the array result; the engine iterates in order.
-                let stream_value = match &svc.stream {
-                    Some(op) => op(parsed.clone()).await?,
-                    None => return Err(missing_op(&entity, "export-stream")),
-                };
-                let rows: Vec<Value> = stream_value
-                    .as_array()
-                    .map(<[Value]>::to_vec)
-                    .unwrap_or_default();
-
-                let decl = export_decl.clone().unwrap_or_default();
-                match crate::entity_export::run_entity_export(
-                    &entity,
-                    &filtered_meta,
-                    &decl,
-                    &ctx.query_pairs,
-                    &rows,
-                ) {
-                    Ok(outcome) => {
-                        let raw = crate::rpc_router::RawResponse {
-                            status: 200,
-                            headers: vec![
-                                ("content-type".to_string(), outcome.content_type.to_string()),
-                                (
-                                    "content-disposition".to_string(),
-                                    format!("attachment; filename=\"{}\"", outcome.filename),
+                Ok(Value::object([
+                    ("_control".to_string(), Value::string("response")),
+                    ("status".to_string(), Value::Number(405.0)),
+                    (
+                        "body".to_string(),
+                        Value::object([
+                            (
+                                "type".to_string(),
+                                Value::string(
+                                    "https://primebrick.io/errors/export-channel-migrated",
                                 ),
-                            ],
-                            body: outcome.bytes,
-                        };
-                        *ctx.raw_response.lock().expect("raw response lock") = Some(raw);
-                        Ok(Value::Null)
-                    }
-                    Err(message) => Err(RouterError::Other(
-                        crate::http_server::PipelineError::generic(&message),
-                    )),
-                }
+                            ),
+                            (
+                                "title".to_string(),
+                                Value::string("Export channel migrated"),
+                            ),
+                            ("status".to_string(), Value::Number(405.0)),
+                            (
+                                "detail".to_string(),
+                                Value::string(
+                                    "The synchronous export stream is dead by design (P8 document-generation architecture): POST this same path — the export is generated asynchronously and delivered into your Downloads drive with a mail notification.",
+                                ),
+                            ),
+                            (
+                                "internal_code".to_string(),
+                                Value::string("EXPORT_CHANNEL_MIGRATED"),
+                            ),
+                        ]),
+                    ),
+                ]))
             }) as BoxFuture<'static, OpResult>
         });
     }

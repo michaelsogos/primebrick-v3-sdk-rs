@@ -246,6 +246,7 @@ fn with_synthesized_ctas(
 
     let mut row: Vec<Value> = Vec::new();
     let mut bulk: Vec<Value> = Vec::new();
+    let mut entity_level: Vec<Value> = Vec::new();
     for op in ops {
         // `crud_action` routes merge INTO the standard action entry —
         // they never synthesize a custom CTA (no doppia CTA).
@@ -296,7 +297,22 @@ fn with_synthesized_ctas(
         if let Some(variant) = &cta.variant {
             entry.insert("variant", Value::string(variant.clone()));
         }
-        if placement == "row" {
+        if placement == "entity" {
+            // entity-level CTA — the expose_editing_value generation: same
+            // chrome as bulk minus requires_selection (the reference
+            // service-routes.ts placement === "entity" branch).
+            if let Some(rp) = &required_permission {
+                entry.insert("required_permission", rp.clone());
+            }
+            entry.insert(
+                "require_step_up",
+                Value::Bool(cta.require_step_up.unwrap_or(route_mfa)),
+            );
+            if let Some(ck) = &cta.confirm_key {
+                entry.insert("confirm_key", Value::string(ck.clone()));
+            }
+            entity_level.push(Value::Object(entry));
+        } else if placement == "row" {
             if let Some(dwd) = cta.disabled_when_deleted {
                 entry.insert("disabled_when_deleted", Value::Bool(dwd));
             }
@@ -344,11 +360,16 @@ fn with_synthesized_ctas(
         .as_ref()
         .and_then(|t| value_object_get(t, "bulk_custom_actions"))
         .cloned();
+    let authored_entity = table
+        .as_ref()
+        .and_then(|t| value_object_get(t, "entity_custom_actions"))
+        .cloned();
 
     let merged_row = merge_ctas(row, authored_row.as_ref());
     let merged_bulk = merge_ctas(bulk, authored_bulk.as_ref());
+    let merged_entity = merge_ctas(entity_level, authored_entity.as_ref());
 
-    // `{...meta, table: {...meta.table, row_custom_actions, bulk_custom_actions}}`
+    // `{...meta, table: {...meta.table, row_custom_actions, bulk_custom_actions, entity_custom_actions}}`
     let mut new_table = OrderedObject::new();
     if let Some(Value::Object(t)) = &table {
         for (k, v) in t.iter() {
@@ -357,6 +378,7 @@ fn with_synthesized_ctas(
     }
     new_table.insert("row_custom_actions", Value::Array(merged_row));
     new_table.insert("bulk_custom_actions", Value::Array(merged_bulk));
+    new_table.insert("entity_custom_actions", Value::Array(merged_entity));
 
     let mut new_meta = OrderedObject::new();
     if let Some(obj) = meta.as_object() {
@@ -496,6 +518,9 @@ pub fn make_service_routes(
                     items.extend(rows.iter().cloned());
                 }
                 if let Some(Value::Array(rows)) = value_object_get(table, "bulk_custom_actions") {
+                    items.extend(rows.iter().cloned());
+                }
+                if let Some(Value::Array(rows)) = value_object_get(table, "entity_custom_actions") {
                     items.extend(rows.iter().cloned());
                 }
                 items

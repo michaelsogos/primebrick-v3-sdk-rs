@@ -20,7 +20,7 @@ use primebrick_core::Value;
 
 use crate::message_key_provider::MessageKeyProvider;
 use crate::shared_config::{
-    config_version_of, fetch_shared_config_tristate, get_shared_config, set_shared_config,
+    config_version_of, fetch_shared_config, get_shared_config, set_shared_config,
     subscribe_config_changed, telemetry_log_level,
 };
 
@@ -35,7 +35,7 @@ struct RefreshState {
 /// One refresh cycle — re-fetch and apply. False on fetch failure: the last
 /// known-good snapshot stays untouched (tri-state doctrine).
 async fn refresh_config_planes(nc: &async_nats::Client, kp: &MessageKeyProvider) -> bool {
-    match fetch_shared_config_tristate(nc, kp).await {
+    match fetch_shared_config(nc, kp).await {
         Some(cfg) => {
             set_shared_config(&cfg);
             // The level applies live, only when the row exists — a removal
@@ -147,7 +147,7 @@ pub async fn wire_config_plane(
     // while neither redis_url nor telemetry is present (a concurrent BE may
     // not have registered its responder yet), then degrades to no-config and
     // lets the reconcile heal it autonomously.
-    let mut shared = fetch_shared_config_tristate(nc, &*provider).await;
+    let mut shared = fetch_shared_config(nc, &*provider).await;
     for _ in 0..4 {
         let populated = shared
             .as_ref()
@@ -157,7 +157,7 @@ pub async fn wire_config_plane(
             break;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
-        shared = fetch_shared_config_tristate(nc, &*provider).await;
+        shared = fetch_shared_config(nc, &*provider).await;
     }
     let boot_degraded = shared.is_none();
     let shared = shared.unwrap_or_else(|| Value::object([]));
