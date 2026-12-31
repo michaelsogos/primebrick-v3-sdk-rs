@@ -4,10 +4,13 @@
 //! NATS `config.get` governed correlation-reply + `config.changed` broadcast,
 //! exactly as the reference:
 //!
-//! - fetch_shared_config is best-effort BY CONSTRUCTION: any failure (no
-//!   responders, timeout, reply error, undecodable frame) degrades to an
-//!   empty object — a service must never crash because shared config is
-//!   unavailable.
+//! - fetch_shared_config is TRI-STATE by contract (the evolved reference,
+//!   security-lane tri-state ratification): a resolved object — even an
+//!   empty one — is DOWNLOADED TRUTH; `None` is FAILURE (no responders,
+//!   timeout, reply error, undecodable frame) and the caller must never
+//!   treat it as configuration. Failure and empty truth can never collapse
+//!   into the same shape: a failed reload leaves the last known-good
+//!   snapshot untouched.
 //! - config.changed is an unqueued fire-and-forget broadcast: every service
 //!   instance must receive it.
 
@@ -23,15 +26,16 @@ pub const SHARED_CONFIG_SUBJECT: &str = "config.get";
 pub const CONFIG_CHANGED_SUBJECT: &str = "config.changed";
 pub const SHARED_CONFIG_TIMEOUT_MS: u64 = 5000;
 
-/// Fetch the BE-owned shared config through the governed correlation.
-///
-/// Best-effort: returns an empty object if the BE doesn't respond, times out
-/// or the reply is an error envelope. The caller checks individual fields
-/// rather than assuming the whole object is populated.
+/// Fetch the BE-owned shared config through the governed correlation —
+/// the ONE canonical fetch, mirror of the reference `fetchSharedConfig`:
+/// `Some` is downloaded truth (even an empty object), `None` is failure —
+/// timeout, no responder, transport error, error envelope or a non-object
+/// payload. A service must never crash because shared config is unavailable,
+/// and it must never mistake failure for an empty configuration.
 pub async fn fetch_shared_config(
     nc: &async_nats::Client,
     key_provider: &impl MessageKeyWindow,
-) -> Value {
+) -> Option<Value> {
     let response = call_nats(
         nc,
         key_provider,
@@ -41,8 +45,8 @@ pub async fn fetch_shared_config(
     )
     .await;
     match response {
-        Ok(v) if v.as_object().is_some() => v,
-        _ => Value::object([]),
+        Ok(v) if v.as_object().is_some() => Some(v),
+        _ => None,
     }
 }
 
@@ -143,31 +147,6 @@ pub fn get_shared_config() -> Result<Value, String> {
 }
 
 // ── boot/reload consumers (RS-P3) ───────────────────────────────────────────
-
-/// Tri-state fetch for the boot/reload path — the evolved reference
-/// (security-lane TASK 25, ratifica A+D): `None` is FAILURE — timeout, no
-/// responder, error envelope — never configuration; `Some` is DOWNLOADED
-/// TRUTH even when empty. A failed reload must leave the last known-good
-/// snapshot untouched, which is impossible when failure and empty truth
-/// collapse into the same shape. The legacy empty-on-failure fetch above
-/// stays frozen: the config-resolution conformance surface measures it.
-pub async fn fetch_shared_config_tristate(
-    nc: &async_nats::Client,
-    key_provider: &impl MessageKeyWindow,
-) -> Option<Value> {
-    let response = call_nats(
-        nc,
-        key_provider,
-        SHARED_CONFIG_SUBJECT,
-        &Value::object([]),
-        SHARED_CONFIG_TIMEOUT_MS,
-    )
-    .await;
-    match response {
-        Ok(v) if v.as_object().is_some() => Some(v),
-        _ => None,
-    }
-}
 
 /// Numeric coercion of `config_version` at the consumer boundary — the
 /// security-lane bigint lesson: the ext-json wire carries integers in
