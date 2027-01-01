@@ -6,6 +6,8 @@
 pub mod api_key;
 pub mod auth_gateway;
 pub mod avalon_file_client;
+pub mod brick_enrollment;
+pub mod brick_runtime_identity;
 pub mod cache;
 pub mod config_loader;
 pub mod config_plane;

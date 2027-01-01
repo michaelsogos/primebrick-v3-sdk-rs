@@ -28,6 +28,28 @@ use crate::instance_identity::get_instance_id;
 use crate::message_key_provider::{MessageKeyProvider, MessageKeyWindow};
 
 pub const SERVICE_SUBJECT_REGISTER: &str = "service.register";
+/// Wave-4/RS-W77 proof attachment — the ONE seam where certification enters
+/// the wire (mirror of service-registrar.ts attachProof). The payload is
+/// signed VERBATIM before the proof fields are added; the verifier strips
+/// exactly `certificate`+`payload_signature` and verifies the rest
+/// byte-for-byte. Absent identity the payload travels unsigned —
+/// observe-mode by construction, the gate decision lives in the verifier
+/// never here.
+pub fn attach_proof(payload: &Value, identity: Option<(&[u8], &Value)>) -> Value {
+    let Some((seed, certificate)) = identity else {
+        return payload.clone();
+    };
+    let signature = primebrick_core::sign_service_payload(payload, seed)
+        .expect("runtime seed is always 32 bytes — signing is infallible here");
+    let mut obj = match payload.as_object() {
+        Some(o) => o.clone(),
+        None => return payload.clone(),
+    };
+    obj.insert("certificate", certificate.clone());
+    obj.insert("payload_signature", Value::string(signature));
+    Value::Object(obj)
+}
+
 pub const SERVICE_SUBJECT_HEARTBEAT: &str = "service.heartbeat";
 pub const SERVICE_SUBJECT_UNREGISTER: &str = "service.unregister";
 pub const SERVICE_SUBJECT_STALE: &str = "service.stale";
@@ -214,6 +236,7 @@ pub(crate) fn nats_headers_carrier(
 pub async fn wire_vault_rotation_hints(
     nc: &async_nats::Client,
     provider: Arc<MessageKeyProvider>,
+    enrollment: Option<Arc<crate::brick_runtime_identity::EnrollmentLoopHolder>>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let mut sub = nc
         .subscribe("secret_vault.rotated")
@@ -252,6 +275,12 @@ pub async fn wire_vault_rotation_hints(
                 let name = obj.get("name").and_then(|v| v.as_str());
                 if scope == Some("global") && name == Some("service_message_key_material") {
                     provider.refresh().await;
+                    // the certificate pins the mesh generation at issuance —
+                    // re-certify the same boot key against the new generation
+                    // (wave-4 self-heal, create-microservice.ts:836-838).
+                    if let Some(holder) = &enrollment {
+                        holder.reenroll();
+                    }
                 }
                 Ok(())
             };
@@ -319,6 +348,7 @@ pub struct ServiceRegistrar<P: MessageKeyWindow + Send + Sync + 'static> {
     config: OrderedObject,
     heartbeat: Mutex<Option<tokio::task::JoinHandle<()>>>,
     reregister_in_progress: AtomicBool,
+    identity: Mutex<Option<Arc<crate::brick_runtime_identity::EnrollmentLoopHolder>>>,
 }
 
 impl<P: MessageKeyWindow + Send + Sync + 'static> ServiceRegistrar<P> {
@@ -352,6 +382,7 @@ impl<P: MessageKeyWindow + Send + Sync + 'static> ServiceRegistrar<P> {
             config: cfg,
             heartbeat: Mutex::new(None),
             reregister_in_progress: AtomicBool::new(false),
+            identity: Mutex::new(None),
         }
     }
 
@@ -432,7 +463,7 @@ impl<P: MessageKeyWindow + Send + Sync + 'static> ServiceRegistrar<P> {
             }
         }
         entries.extend(self.health_tail(verdict));
-        Value::object(entries)
+        self.apply_identity_proof(Value::object(entries))
     }
 
     fn register_payload(&self, verdict: &Value) -> Value {
@@ -483,13 +514,42 @@ impl<P: MessageKeyWindow + Send + Sync + 'static> ServiceRegistrar<P> {
         if let Some(v) = cfg_get(&self.config, "licensing") {
             entries.push(("licensing".to_string(), v.clone()));
         }
-        Value::object(entries)
+        self.apply_identity_proof(Value::object(entries))
     }
 
     /// Register through service.register request/reply, retrying forever
     /// until the BE acknowledges. A service that never registers does not
     /// exist to the platform, so this future intentionally never resolves
     /// on refusal.
+    /// Wire the certification identity holder — mirrors the reference
+    /// `identityProvider` callback: the holder may be empty while enrollment
+    /// is in flight and the payload simply travels unsigned (observe-mode).
+    pub fn set_identity_holder(
+        &self,
+        holder: Arc<crate::brick_runtime_identity::EnrollmentLoopHolder>,
+    ) {
+        *self.identity.lock().expect("identity lock") = Some(holder);
+    }
+
+    /// The proof seam shared by every service payload construction — the
+    /// continuous credential covers registration AND heartbeat exactly like
+    /// the reference: sign verbatim, attach certificate+signature; absent
+    /// identity the payload travels unsigned (observe-mode).
+    fn apply_identity_proof(&self, payload: Value) -> Value {
+        let identity = self
+            .identity
+            .lock()
+            .expect("identity lock")
+            .clone()
+            .and_then(|h| h.current());
+        attach_proof(
+            &payload,
+            identity
+                .as_ref()
+                .map(|i| (i.seed.as_slice(), &i.certificate)),
+        )
+    }
+
     pub async fn register(&self) {
         let verdict = self.run_health_checks().await;
         let payload = self.register_payload(&verdict);
