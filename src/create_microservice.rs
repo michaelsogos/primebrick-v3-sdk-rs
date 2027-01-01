@@ -277,10 +277,41 @@ where
         .await
         .map_err(|e| format!("nats connect {nats_url}: {e}"))?;
 
+    // 6a-bis. Brick certification (wave-4/RS-W77): if the artifact carries a
+    //         signed brick-manifest.json, start the self-healing enrollment
+    //         loop — the keypair is born in-process, enrollment runs in
+    //         background and NEVER blocks boot; registration/heartbeat proofs
+    //         appear at the tick after the certificate lands. Unsigned
+    //         artifacts simply never certify — observe-mode by construction,
+    //         never an error.
+    let brick_manifest = crate::brick_runtime_identity::read_brick_manifest(
+        &std::env::current_dir().unwrap_or_default(),
+    );
+    let enrollment_loop = brick_manifest.as_ref().map(|manifest| {
+        crate::brick_runtime_identity::start_enrollment_loop(
+            nc.clone(),
+            manifest.clone(),
+            service_name.clone(),
+            crate::brick_runtime_identity::brick_state_dir(),
+        )
+    });
+    if brick_manifest.is_none() {
+        crate::logger::host_log(
+            "info",
+            "no brick-manifest.json in the artifact — the service runs uncertified (observe-mode)",
+            None,
+        );
+    }
+
     // 6b. vault rotation hints — metadata-only broadcast on the dedicated
     //     subject; the correct consumer reaction is a direct-DAL re-read.
     {
-        crate::service_registrar::wire_vault_rotation_hints(&nc, Arc::clone(&provider)).await?;
+        crate::service_registrar::wire_vault_rotation_hints(
+            &nc,
+            Arc::clone(&provider),
+            enrollment_loop.clone(),
+        )
+        .await?;
         nc.flush().await.map_err(|e| format!("flush: {e}"))?;
     }
 
@@ -595,6 +626,9 @@ where
         &format!("primebrick-{service_name}"),
         None,
     ));
+    if let Some(holder) = &enrollment_loop {
+        registrar.set_identity_holder(Arc::clone(holder));
+    }
     registrar.register().await;
     registrar.clone().start_heartbeat().await;
 
@@ -613,6 +647,13 @@ where
         shutdown.add_cleanup(Box::new(move || {
             Box::pin(async move {
                 let _ = registrar.unregister().await;
+            })
+        }));
+    }
+    if let Some(holder) = enrollment_loop.clone() {
+        shutdown.add_cleanup(Box::new(move || {
+            Box::pin(async move {
+                holder.stop();
             })
         }));
     }

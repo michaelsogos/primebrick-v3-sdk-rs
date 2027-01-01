@@ -185,7 +185,7 @@ fn consumer_span_closes_the_circle() {
         let _config_sub = subscribe_config_changed(&nc, provider.clone(), |_payload| async {})
             .await
             .expect("config.changed subscription boots");
-        let _vault_task = wire_vault_rotation_hints(&nc, provider.clone())
+        let _vault_task = wire_vault_rotation_hints(&nc, provider.clone(), None)
             .await
             .expect("vault-hint subscription boots");
         // the subscription operations must reach the broker before the
