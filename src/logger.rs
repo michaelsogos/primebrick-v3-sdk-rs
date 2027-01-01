@@ -221,6 +221,11 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// Emit one line through the gate — stdout IS the operator surface in
 /// docker-land. Color off: container logs are consumed as text.
+///
+/// RS-W75: after the gate the line ALSO rides the telemetry logs pipeline
+/// — the exact mirror of the reference emit (logger.ts:311-317: the gate
+/// precedes the sink, a filtered line never exports). Telemetry disabled
+/// means one read lock of cost — the noop contract of the plane.
 pub fn host_log(level: &str, msg: &str, meta: Option<&Value>) {
     if !level_enabled(level) {
         return;
@@ -241,6 +246,7 @@ pub fn host_log(level: &str, msg: &str, meta: Option<&Value>) {
     print!("{line}");
     use std::io::Write;
     let _ = std::io::stdout().flush();
+    crate::telemetry::emit_log_record(level, msg, meta);
 }
 
 pub fn debug(msg: &str) {

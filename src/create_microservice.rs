@@ -630,6 +630,16 @@ where
             (dal_close)().await;
         })
     }));
+    // the telemetry drain — the reference position in the cleanup chain
+    // (create-microservice.ts:1328): AFTER heartbeat/unregister/nats/dal so
+    // the spans and log records those operations produce are still recorded,
+    // BEFORE the process lets go. Provider shutdown flushes the batch
+    // queues — a brick's final lines reach the collector.
+    shutdown.add_cleanup(Box::new(move || {
+        Box::pin(async move {
+            crate::telemetry::shutdown_telemetry().await;
+        })
+    }));
     {
         let server = Arc::clone(&server);
         shutdown.add_cleanup(Box::new(move || {

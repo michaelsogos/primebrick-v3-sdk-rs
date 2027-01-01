@@ -26,8 +26,11 @@
 use std::sync::{Arc, OnceLock, RwLock};
 
 use opentelemetry::KeyValue;
+use opentelemetry::logs::{LogRecord as _, Logger as _, LoggerProvider as _, Severity};
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use opentelemetry::trace::{SpanKind, Status, TraceContextExt, TracerProvider};
+use opentelemetry_sdk::logs::log_processor_with_async_runtime::BatchLogProcessor;
+use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
 use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider, ShouldSample};
 use opentelemetry_sdk::{runtime, trace::span_processor_with_async_runtime::BatchSpanProcessor};
@@ -51,6 +54,12 @@ pub struct TelemetryConfig {
 
 struct Pipeline {
     provider: SdkTracerProvider,
+    /// RS-W75 — the logs signal of the same pipeline (otel.ts:238-251): one
+    /// batch processor, one exporter, the SAME resource identity. The logger
+    /// is cached inside the pipeline — cheap scope handle, re-created on
+    /// every hot-swap exactly like the provider itself.
+    logger_provider: SdkLoggerProvider,
+    logger: SdkLogger,
 }
 
 static PLANE: OnceLock<RwLock<Option<Arc<Pipeline>>>> = OnceLock::new();
@@ -145,6 +154,21 @@ fn build_pipeline(
     if let Some(headers) = &cfg.otlp_headers {
         exporter_builder = exporter_builder.with_headers(headers.iter().cloned().collect());
     }
+    // the logs exporter — RS-W75: same transport shape, same headers, the
+    // per-signal path composition of the reference (`${base}/v1/logs`,
+    // otel.ts:245) — built here before the span exporter consumes the
+    // endpoint string.
+    let mut log_exporter_builder = opentelemetry_otlp::LogExporter::builder().with_http();
+    if let Some(endpoint) = &cfg.otlp_endpoint {
+        log_exporter_builder = log_exporter_builder
+            .with_endpoint(format!("{}/v1/logs", endpoint.trim_end_matches('/')));
+    }
+    if let Some(headers) = &cfg.otlp_headers {
+        log_exporter_builder = log_exporter_builder.with_headers(headers.iter().cloned().collect());
+    }
+    let log_exporter = log_exporter_builder
+        .build()
+        .expect("OTLP log exporter builds — the endpoint is validated config");
     let exporter = exporter_builder
         .build()
         .expect("OTLP span exporter builds — the endpoint is validated config");
@@ -157,6 +181,10 @@ fn build_pipeline(
     // runtime the brick already owns — configure must therefore happen
     // inside the service runtime, which the brick boot always is.
     let batch = BatchSpanProcessor::builder(exporter, runtime::Tokio).build();
+    // the logs batch processor rides the same async runtime for the same
+    // measured reason — the default thread-based processor cannot drive
+    // the hyper client.
+    let log_batch = BatchLogProcessor::builder(log_exporter, runtime::Tokio).build();
     // the resource identity of the reference contract (otel.ts:216-221) —
     // the semconv quadruple that makes replicas distinguishable downstream:
     // the collector backend groups and names every span by THESE attributes,
@@ -182,9 +210,20 @@ fn build_pipeline(
     let provider = SdkTracerProvider::builder()
         .with_span_processor(batch)
         .with_sampler(build_sampler(cfg))
+        .with_resource(resource.clone())
+        .build();
+    let logger_provider = SdkLoggerProvider::builder()
+        .with_log_processor(log_batch)
         .with_resource(resource)
         .build();
-    Some(Pipeline { provider })
+    // the reference scope name (otel.ts:435: getLogger("primebrick")) — the
+    // instrumentation scope every operational record carries downstream.
+    let logger = logger_provider.logger("primebrick");
+    Some(Pipeline {
+        provider,
+        logger_provider,
+        logger,
+    })
 }
 
 /// Build/swap the pipeline — the hot-swap entry. The retired provider is
@@ -206,6 +245,7 @@ pub fn configure_telemetry(cfg: TelemetryConfig, service_name: &str, service_ver
         // emission ever blocks on the teardown.
         std::thread::spawn(move || {
             let _ = old.provider.shutdown();
+            let _ = old.logger_provider.shutdown();
         });
     }
 }
@@ -221,9 +261,103 @@ pub async fn flush_telemetry() {
     if let Some(pipeline) = current {
         let _ = tokio::task::spawn_blocking(move || {
             let _ = pipeline.provider.force_flush();
+            let _ = pipeline.logger_provider.force_flush();
         })
         .await;
     }
+}
+
+/// Drain + teardown of the current pipeline — mirror of shutdownTelemetry
+/// (otel.ts:378-387), the graceful-shutdown cleanup of every brick. The
+/// provider shutdowns FLUSH the batch queues: records emitted in a brick's
+/// final seconds still reach the collector instead of dying silently in
+/// the queue. Like the reference the drain runs BEFORE the plane clears —
+/// emissions landing during the drain window still flush out.
+/// Blocking waits ride the blocking pool: safe on every runtime flavor.
+pub async fn shutdown_telemetry() {
+    let current = plane().read().expect("telemetry plane read lock").clone();
+    if let Some(pipeline) = current {
+        let drained = tokio::task::spawn_blocking(move || {
+            let _ = pipeline.provider.shutdown();
+            let _ = pipeline.logger_provider.shutdown();
+        })
+        .await;
+        let _ = drained;
+    }
+    let mut guard = plane().write().expect("telemetry plane write lock");
+    *guard = None;
+}
+
+// ─── logs emission (RS-W75) — the otelLogSink mirror (otel.ts:432-441) ───
+
+/// The severity contract of the reference table (otel.ts:391-407) — the
+/// exact byte mapping downstream filtering routes on. `done` is the
+/// INFO family by reference design.
+fn severity_of(level: &str) -> (Severity, &'static str) {
+    match level {
+        "debug" => (Severity::Debug, "DEBUG"),
+        "info" | "done" => (Severity::Info, "INFO"),
+        "warn" => (Severity::Warn, "WARN"),
+        _ => (Severity::Error, "ERROR"),
+    }
+}
+
+/// Meta Value → OTel AnyValue. Scalars carry typed; every structural value
+/// (object/array/decimal/instant/bytes/vector) carries ext-json stringified
+/// — the ledgered RS-W75 decision: the OTel attribute model admits scalars
+/// only, the reference TS passes objects through and lets its SDK degrade
+/// them internally; the rust conversion stringifies explicitly so nothing
+/// is ever dropped silently and the SIEM reads canonical bytes. Null is
+/// skipped — the OTel attribute model has no null concept and downstream
+/// drops it anyway.
+fn meta_value_to_any(value: &primebrick_core::Value) -> Option<opentelemetry::logs::AnyValue> {
+    use primebrick_core::Value;
+    match value {
+        Value::Null => None,
+        Value::Bool(b) => Some((*b).into()),
+        Value::Number(f) => Some((*f).into()),
+        Value::BigInt(i) => {
+            if let Ok(narrow) = i64::try_from(i) {
+                Some(narrow.into())
+            } else {
+                // arbitrary precision beyond int64 — the wire degradation of
+                // the value model itself: self-describing ext-json, never
+                // truncation.
+                Some(primebrick_core::ext_json_stringify(value, None).into())
+            }
+        }
+        Value::Str(s) => Some(s.clone().into()),
+        structural => Some(primebrick_core::ext_json_stringify(structural, None).into()),
+    }
+}
+
+/// Emit one log record on the current pipeline — called by
+/// `logger::host_log` AFTER the level gate, mirroring the reference emit
+/// exactly (logger.ts:311-317: a filtered line never reaches the sink).
+/// Re-resolves the plane on every call — the hot-swap truth of the traces
+/// plane holds identically here. Telemetry disabled means the plane is
+/// empty and the call costs one read lock — the noop contract.
+///
+/// The trace correlation is the sdk's own: emit auto-populates trace
+/// context from `Context::current()` when a span is active (measured in
+/// opentelemetry_sdk-0.33.1/src/logs/logger.rs) — the rust mirror of the
+/// reference's explicit `context: context.active()`.
+pub(crate) fn emit_log_record(level: &str, msg: &str, meta: Option<&primebrick_core::Value>) {
+    let current = plane().read().expect("telemetry plane read lock").clone();
+    let Some(pipeline) = current else { return };
+    let (severity_number, severity_text) = severity_of(level);
+    let mut record = pipeline.logger.create_log_record();
+    record.set_severity_text(severity_text);
+    record.set_severity_number(severity_number);
+    record.set_body(msg.to_string().into());
+    if let Some(primebrick_core::Value::Object(obj)) = meta {
+        for (key, value) in obj.iter() {
+            if let Some(any) = meta_value_to_any(value) {
+                record.add_attribute(key.to_string(), any);
+            }
+        }
+    }
+    pipeline.logger.emit(record);
 }
 
 /// The composite propagator — traceparent + baggage exactly like the
