@@ -1,6 +1,6 @@
 [package]
 name = "primebrick-sdk"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -14,7 +14,7 @@ description = "microservice shell of the Primebrick fabric — boot, HTTP, NATS,
 # RS-W56 — integration-test visibility ONLY: the SAME libraries already
 # ratified in dependency scope at the SAME exact pins (ledger arch-polyglot-
 # rust-microservices.md RS-W56). Zero new admissions, zero version drift.
-primebrick-core = { path = "../primebrick-v3-core-rs", version = "=3.1.0" }
+primebrick-core = { path = "../primebrick-v3-core-rs", version = "=3.2.0" }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 tokio = { version = "=1.54.2", features = ["rt", "rt-multi-thread", "time", "macros", "net"] }
 # RS-H6 — the fake-avalon in-process server for the internal-client proofs:
@@ -27,8 +27,8 @@ opentelemetry-proto = { version = "=0.33.1", default-features = false, features 
 prost = "=0.14.6"
 
 [dependencies]
-primebrick-core = { path = "../primebrick-v3-core-rs", version = "=3.1.0" }
-primebrick-dal-pg = { path = "../primebrick-v3-dal-rs/crates/primebrick-dal-pg", version = "=3.1.0" }
+primebrick-core = { path = "../primebrick-v3-core-rs", version = "=3.2.0" }
+primebrick-dal-pg = { path = "../primebrick-v3-dal-rs/crates/primebrick-dal-pg", version = "=3.2.0" }
 
 # RS-W10 admissions (plan §8.3 register — candidate pre-approved, per-real-consumption):
 # async-nats the NATS shell — live probe GREEN 2026-12-19 on the real stack
